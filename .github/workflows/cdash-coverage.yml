@@ -17,8 +17,37 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Only the upstream repository submits to CDash, forks skip the coverage job (the "Tests"
+  # workflow still runs there). A fork would submit under the same site and build names as
+  # upstream: its Nightly/Continuous "-master" builds get the same stamp, and CDash replaces one
+  # build by the other (its coverage is lost, or the coverage upload fails because it targets the
+  # replaced build); its pull request builds carry the fork's own PR numbers, easily mistaken for
+  # upstream ones. Pull requests from a fork to upstream run in upstream and are submitted.
+  # This checks the fork status, not the repository name, so it keeps working when the repository
+  # is renamed or transferred. Scheduled runs carry no repository details in github.event, hence
+  # the API call.
+  fork-check:
+    name: Check whether repository is a fork
+    runs-on: 'ubuntu-24.04'
+    outputs:
+      is-fork: ${{ steps.check.outputs.is-fork }}
+    steps:
+    - id: check
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        fork=$(gh api "repos/$GITHUB_REPOSITORY" --jq .fork)
+        case "$fork" in
+          true) echo "::notice::$GITHUB_REPOSITORY is a fork: CDash coverage runs in the upstream repository only" ;;
+          false) ;;
+          *) echo "::error::unexpected fork status '$fork' of $GITHUB_REPOSITORY"; exit 1 ;;
+        esac
+        echo "is-fork=$fork" >> "$GITHUB_OUTPUT"
+
   coverage:
     name: Coverage (CDash)
+    needs: fork-check
+    if: needs.fork-check.outputs.is-fork == 'false'
     runs-on: 'ubuntu-24.04'
 
     steps:
