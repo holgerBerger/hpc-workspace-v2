@@ -683,7 +683,7 @@ Database* Config::openDB(const string fs) const {
     }
 
     // DB version check for later support of v2 database
-    if (getFsConfig(fs).version == string("v1") || getFsConfig(fs).version == string("1") || getFsConfig(fs).version == string("") {
+    if (getFsConfig(fs).version == string("v1") || getFsConfig(fs).version == string("1") || getFsConfig(fs).version == string("")) {
         return new FilesystemDBV1(this, fs);
     } else {
         throw DatabaseException(fmt::format("unsupported DB version <{}>", getFsConfig(fs).version));
