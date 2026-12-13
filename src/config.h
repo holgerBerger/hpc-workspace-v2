@@ -78,6 +78,7 @@ struct Filesystem_config {
     string spaceselection; // method to select from spaces list: random (default), uid, gid
     string deletedPath;    // subdirectory to move deleted workspaces to, relative path
     string database;       // path to workspace db for this filesystem
+    string version;        // version of the filesystems DB
     strings groupdefault;  // groups having this filesystem as default
     strings userdefault;   // users having this filesytem as default
     strings user_acl;      // if present, users have to match ACL, user or +user grant access, -user denies

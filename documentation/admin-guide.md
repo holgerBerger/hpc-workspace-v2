@@ -232,6 +232,7 @@ duration: 10                    # maximum duration in days, default for all work
 maxextensions: 1                # maximum number of times a user can ask for an extension
 filesystems:              #! or 'workspaces' for compatibility
   ws1:				#! name of the workspace location
+    version: v1
     comment: "for all users"
     database: /tmp/ws/ws1-db	#! default DB directory
     deleted: .removed		#! name of the subdirectory used for expired workspaces
@@ -573,6 +574,11 @@ this location cannot be extended anymore.
 
 Analog to `allocatable` option above. If set to `no`, workspaces cannot be
 restored to this location anymore.
+
+#### `version`
+
+Specifies the version of the DB format to use for this location. Default is `v1`, which is the original DB format
+as used in V1 for compatibility (case sensitive field).
 
 ## Internals
 

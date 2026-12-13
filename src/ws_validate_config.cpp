@@ -412,6 +412,16 @@ int main(int argc, char** argv) {
 
         auto restorable = ws.restorable;
         fmt::println("    restorable: {}", restorable);
+
+        auto version = ws.version;
+        if (version == string("")) {
+            spdlog::warn("version: no version found, assuming v1");
+            version = string("v1");
+        } else if (version != string("v1") && version != string("1")) {
+            spdlog::error("version: unknown version {}", version);
+            return 1;
+        }
+        fmt::println("    version: {}", version);
     }
     spdlog::info("config is valid!");
 }

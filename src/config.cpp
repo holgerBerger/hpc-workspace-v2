@@ -290,6 +290,10 @@ void Config::readYAML(string yamlstr) {
                         node >> fs.restorable;
                     if (node = ws["comment"]; node.has_val())
                         node >> fs.comment;
+                    if (node = ws["version"]; node.has_val())
+                        node >> fs.version;
+                    else
+                        fs.version = string("v1");
 
                     if (fs.maxduration == 0 && global.maxduration != 0) {
                         fs.maxduration = global.maxduration;
@@ -430,6 +434,10 @@ void Config::readYAML(const string yaml) {
                         fs.restorable = true;
                     if (ws["comment"])
                         fs.comment = ws["comment"].as<string>();
+                    if (ws["version"])
+                        fs.version = ws["version"].as<string>();
+                    else
+                        fs.version = string("v1");
                     filesystems[fs.name] = fs;
                 }
             }
@@ -659,7 +667,6 @@ groupend:
 Database* Config::openDB(const string fs) const {
     if (traceflag)
         spdlog::trace("opendb {}", fs);
-    // TODO: version check here to determine which DB to open
 
     // check for magic in DB entry, to avoid that DB is not existing and all workspaces
     // get wiped by accident, e.g. due to mouting problems if DB is not in same FS as workspaces
@@ -675,7 +682,13 @@ Database* Config::openDB(const string fs) const {
             fmt::format("DB directory {} from fs {} does not contain .ws_db_magic", getFsConfig(fs).database, fs));
     }
 
-    return new FilesystemDBV1(this, fs);
+    // DB version check for later support of v2 database
+    if (getFsConfig(fs).version == string("v1") || getFsConfig(fs).version == string("1") || getFsConfig(fs).version == string("") {
+        return new FilesystemDBV1(this, fs);
+    } else {
+        throw DatabaseException(fmt::format("unsupported DB version <{}>", getFsConfig(fs).version));
+    }
+
 }
 
 // return path to database for given filesystem, or empy string
