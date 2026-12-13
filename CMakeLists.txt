@@ -107,19 +107,19 @@ if(NOT BUILD_WITH_VCPKG)
 
     FetchContent_Declare(rapidyaml
         GIT_REPOSITORY https://github.com/biojppm/rapidyaml.git
-        GIT_TAG v0.15.2
+        GIT_TAG v0.16.0
     )
     FetchContent_MakeAvailable(rapidyaml)
 
     FetchContent_Declare(fmt
         GIT_REPOSITORY https://github.com/fmtlib/fmt.git
-        GIT_TAG 12.2.0
+        GIT_TAG 12.2.1
     )
     FetchContent_MakeAvailable(fmt)
 
     FetchContent_Declare(GSL
         GIT_REPOSITORY https://github.com/microsoft/GSL.git
-        GIT_TAG v4.2.2
+        GIT_TAG v5.0.1
     )
     FetchContent_MakeAvailable(GSL)
 
@@ -138,7 +138,7 @@ if(NOT BUILD_WITH_VCPKG)
     if(BUILD_TESTS)
         FetchContent_Declare(Catch2
             GIT_REPOSITORY https://github.com/catchorg/Catch2.git
-            GIT_TAG v3.7.1
+            GIT_TAG v3.16.1
         )
         FetchContent_MakeAvailable(Catch2)
     endif()
