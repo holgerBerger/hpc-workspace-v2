@@ -29,7 +29,6 @@
  */
 
 #include <algorithm>
-#include <cctype>
 #include <ctime>
 #include <iomanip>
 #include <memory>
