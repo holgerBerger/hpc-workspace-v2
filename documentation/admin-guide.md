@@ -58,8 +58,10 @@ The tool set's main components are user-visible commands (`ws_allocate`,
 (`ws_expirer`, `ws_editdb`, `ws_validate_config`, `ws_prepare`),
 and the configuration file.
 
-All configuration is in ```/etc/ws.d``` (files read in alphabetical order and merged, new in v2)
-or in ```/etc/ws.conf``` as a fallback for compatibility.
+In v2, configuration is loaded from the `/etc/ws.d/` directory when it exists.
+Files in that directory are read in alphabetical order and merged. The tools
+fall back to the single `/etc/ws.conf` file only if `/etc/ws.d/` does not exist,
+not if the directory exists but is empty.
 
 Using ```/etc/ws.d``` allows splitting the configuration into multiple files, e.g. one file per
 filesystem or one base config and separate filesystem definitions. Files are read in alphabetical
@@ -218,31 +220,44 @@ filesystem structure according to the config file.
 
 ## Getting started
 
-A very simple example `ws.conf` file:
+Save the example below as `10-ws1.yaml`:
 
 ```yaml
-admins: [root]			# users listed here can see all workspaces with ws_list
+admins: [root]  # users listed here can see all workspaces with ws_list
 adminmail: [root@localhost]      #! add something meaningful here, it is used to alert of bad conditions
-clustername: My Green Cluster	# some name for the cluster
+clustername: My Green Cluster  # some name for the cluster
 smtphost: mail.mydomain.com     # my smtp server for sending mails
-dbuid: 85			#! a user id, this is the owner of some directories
-dbgid: 85			#! a group id, this is the group of some directories
-default: ws1			#! the default workspace location to use for everybody
+dbuid: 85  #! a user id, this is the owner of some directories
+dbgid: 85  #! a group id, this is the group of some directories
+default: ws1  #! the default workspace location to use for everybody
 duration: 10                    # maximum duration in days, default for all workspaces
 maxextensions: 1                # maximum number of times a user can ask for an extension
 filesystems:              #! or 'workspaces' for compatibility
-  ws1:				#! name of the workspace location
+  ws1:  #! name of the workspace location
     version: v1
     comment: "for all users"
-    database: /tmp/ws/ws1-db	#! default DB directory
-    deleted: .removed		#! name of the subdirectory used for expired workspaces
-    duration: 30		# max lifetime of a workspace in days
-    keeptime: 7			# days to keep deleted data after expiration
-    maxextensions: 3		# maximum number of times a user can ask for an extension
-    spaces: [/tmp/ws/ws1]	#! paths where workspaces are created, this is a list and path is picked randomly or based on uid or guid
+    database: /tmp/ws/ws1-db  #! default DB directory
+    deleted: .removed  #! name of the subdirectory used for expired workspaces
+    duration: 30  # max lifetime of a workspace in days
+    keeptime: 7  # days to keep deleted data after expiration
+    maxextensions: 3  # maximum number of times a user can ask for an extension
+    spaces: [/tmp/ws/ws1]  #! paths where workspaces are created, this is a list and path is picked randomly or based on uid or guid
 ```
 
 **Note:** the lines with ```#!``` as comment are mandatory for a valid config file.
+
+After adjusting the example for your site, install and validate it:
+
+```bash
+sudo install -d /etc/ws.d
+sudo install -m 0644 10-ws1.yaml /etc/ws.d/10-ws1.yaml
+sudo ws_validate_config --config /etc/ws.d
+```
+
+When migrating, move all settings you still need into `/etc/ws.d/` before
+switching; the old file will no longer be read. To use the legacy single-file
+setup instead, keep `/etc/ws.d/` absent and save the same YAML in
+`/etc/ws.conf`.
 
 In this example, any workspace would be created in a directory in
 ```/tmp/ws/ws1``` whenever a user calls ```ws_allocate```, and he would be able
