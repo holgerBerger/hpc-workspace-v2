@@ -422,7 +422,9 @@ int main(int argc, char** argv) {
 
         // catch DB access errors, if DB directory or DB is accessible
         try {
-            for (auto const& id : db->matchPattern(name, userpattern, grouplist, false, listgroups)) {
+            // filter_owner: only send reminders for the user's own workspaces, not for those of a
+            // user whose name merely starts with the same prefix ("alice" vs "alice-bob")
+            for (auto const& id : db->matchPattern(name, userpattern, grouplist, false, listgroups, true)) {
                 std::unique_ptr<DBEntry> entry(db->readEntry(id, false));
                 if (entry) {
                     entrylist.push_back(std::move(entry)); // maybe incorrect use of std::unique_ptr

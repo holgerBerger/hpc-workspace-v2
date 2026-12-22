@@ -347,7 +347,9 @@ int countWorkspaces(const Config& config, const std::string username, const std:
             continue;
         }
 
-        auto matchlist = db->matchPattern("*", username, grouplist, false, false);
+        // filter_owner: the glob "<username>-*" also matches the entries of users whose name
+        // starts with "<username>-", do not count them against this user's quota
+        auto matchlist = db->matchPattern("*", username, grouplist, false, false, true);
         counter += matchlist.size();
     }
 
@@ -495,6 +497,19 @@ bool allocate(const Config& config, const po::variables_map& opt, int duration, 
     // consume an extension
 
     if (ws_exists) {
+        // The entry was addressed by the concatenated ID "<user>-<name>", which is ambiguous
+        // across the dash: caller "alice" reaches the entry of user "alice-bob" (workspace
+        // "project") by asking for name "bob-project". When acting in our own name (no -u, or -u
+        // with our own name), authorize against the stored owner, not the ID (legacy entries
+        // without a stored owner keep working via the heuristic fallback in belongsTo()). A
+        // delegate (-u for another user, non-root) is governed by the group membership and
+        // directory access checks below, root is not restricted here.
+        if (!user::isRoot() && (user_option.empty() || user_option == username) && !dbentry->belongsTo(username)) {
+            spdlog::error("workspace <{}> exists, but belongs to <{}>, not to you.", dbentry->getId(),
+                          dbentry->getUsername());
+            exit(-1); // FIXME: bad for testing
+        }
+
         auto wsdir = dbentry->getWSPath();
         int extension = 0;
         long expiration = 0;

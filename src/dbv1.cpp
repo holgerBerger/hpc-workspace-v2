@@ -267,7 +267,7 @@ void FilesystemDBV1::createEntry(const WsID id, const string username, const str
 // groupworkspaces flag determines if content of DB entry has to be checked for correct group
 //  unittest: yes
 vector<WsID> FilesystemDBV1::matchPattern(const string pattern, const string user, const vector<string> groups,
-                                          const bool deleted, const bool groupworkspaces) {
+                                          const bool deleted, const bool groupworkspaces, const bool filter_owner) {
     if (traceflag)
         spdlog::trace("matchPattern(pattern={},user={},groups={},deleted={},groupworkspace={})", pattern, user, groups,
                       deleted, groupworkspaces);
@@ -336,10 +336,35 @@ vector<WsID> FilesystemDBV1::matchPattern(const string pattern, const string use
         filepattern = fmt::format("{}-{}", user, pattern);
 
     // scan filesystem
+    vector<WsID> ids;
     if (deleted)
-        return listdir(cppfs::path(config->database(fs)) / config->deletedPath(fs), filepattern);
+        ids = listdir(cppfs::path(config->database(fs)) / config->deletedPath(fs), filepattern);
     else
-        return listdir(config->database(fs), filepattern);
+        ids = listdir(config->database(fs), filepattern);
+
+    // The file pattern is a "<user>-<name>" glob, so requesting user "alice" also matches the
+    // entries of user "alice-bob" (their IDs start with "alice-"). Drop the foreign entries by
+    // checking the owner each entry stores. Skipped for group workspaces (the pattern is "*-<name>"
+    // there and entries legitimately belong to other users), for a wildcard user pattern, and for
+    // an empty user. Entries that can not be read stay in the list: their ID already matched the
+    // glob (nothing extra is disclosed), hiding them would swallow the DB corruption errors the
+    // callers report on their own readEntry, and no caller may act on an entry it can not read.
+    if (filter_owner && !groupworkspaces && !user.empty() && user.find_first_of("*?[\\") == string::npos) {
+        vector<WsID> filtered;
+        for (auto const& id : ids) {
+            try {
+                if (readEntry(id, deleted)->belongsTo(user))
+                    filtered.push_back(id);
+                else if (debugflag)
+                    spdlog::debug("matchPattern: dropping entry <{}> not owned by <{}>", id, user);
+            } catch (DatabaseException& e) {
+                filtered.push_back(id);
+            }
+        }
+        ids = filtered;
+    }
+
+    return ids;
 }
 
 // read entry
@@ -627,6 +652,18 @@ string DBEntryV1::getUsername() const {
         return username;
     }
     return utils::getOwner(id);
+}
+
+// Owner authorization, see db.h. The stored `user` field is exact and is compared directly.
+// Entries read from a legacy database have no `user` field: instead of denying everything (which
+// would lock users out of their own workspaces until the DB has been rewritten), fall back to the
+// same best-effort heuristic getUsername() uses. The heuristic resolves the ID against the user
+// database, so it is correct for the common case of a username without dashes.
+bool DBEntryV1::belongsTo(const string& user) const {
+    if (!username.empty()) {
+        return username == user;
+    }
+    return getUsername() == user;
 }
 
 long DBEntryV1::getCreation() const { return creation; }

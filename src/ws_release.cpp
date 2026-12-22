@@ -246,7 +246,17 @@ bool release(const Config& config, const po::variables_map& opt, string filesyst
             else
                 dbid = username + "-" + name;
 
-            entrylist.push_back(std::unique_ptr<DBEntry>(candidate_db->readEntry(dbid, false)));
+            std::unique_ptr<DBEntry> entry(candidate_db->readEntry(dbid, false));
+            // The ID is a plain "<user>-<name>" concatenation, ambiguous across the dash: caller
+            // "alice" addresses the entry of user "alice-bob" (workspace "project") by asking for
+            // name "bob-project". Authorize against the stored owner, not the ID (legacy entries
+            // without one keep working via the heuristic fallback in belongsTo()). Root releases
+            // via -u for the named user and is not restricted here.
+            if (!user::isRoot() && !entry->belongsTo(username)) {
+                spdlog::error("<{}> exists, but belongs to <{}>, not to you.", dbid, entry->getUsername());
+                continue;
+            }
+            entrylist.push_back(std::move(entry));
             db = std::move(candidate_db);
             ws_exists = true;
         } catch (DatabaseException& e) {

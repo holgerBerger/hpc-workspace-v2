@@ -214,7 +214,9 @@ int main(int argc, char** argv) {
 
         // catch unknown errors e.g. in matchPattern
         try {
-            for (auto const& id : db->matchPattern(name, userpattern, grouplist, false, listgroups)) {
+            // filter_owner: a non-privileged caller must not resolve (and print) a workspace that
+            // only looks like theirs due to the ambiguous "<user>-<pattern>" glob
+            for (auto const& id : db->matchPattern(name, userpattern, grouplist, false, listgroups, true)) {
                 try {
                     // catch DB access errors, if DB directory or DB is accessible, continue with next entry on error
                     std::unique_ptr<DBEntry> entry(db->readEntry(id, false));

@@ -511,7 +511,10 @@ int main(int argc, char** argv) {
 
             try {
                 auto db = std::unique_ptr<Database>(config.openDB(fs));
-                auto matchlist = db->matchPattern(pattern, userpattern, grouplist, listexpired, listgroups);
+                // filter_owner: the "<userpattern>-<pattern>" glob can also hit entries of a
+                // user whose name starts with the caller's ("alice" vs "alice-bob"); non-privileged
+                // callers must not see those (disclosure of comment, mail, paths, ...)
+                auto matchlist = db->matchPattern(pattern, userpattern, grouplist, listexpired, listgroups, true);
 
                 // Use bshoshany's parallel loop for database processing
                 global_pool

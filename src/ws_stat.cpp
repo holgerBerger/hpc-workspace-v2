@@ -495,7 +495,9 @@ int main(int argc, char** argv) {
 
         // Process database entries serially to avoid nested parallelism issues
         std::mutex mtx;
-        auto matches = db->matchPattern(pattern, userpattern, grouplist, false, listgroups);
+        // filter_owner: do not include (or disclose) entries of a user whose name merely starts
+        // with the caller's ("alice" vs "alice-bob") in this user's statistics
+        auto matches = db->matchPattern(pattern, userpattern, grouplist, false, listgroups, true);
         for (size_t i = 0; i < matches.size(); i++) {
             try {
                 auto entry = db->readEntry(matches[i], false);

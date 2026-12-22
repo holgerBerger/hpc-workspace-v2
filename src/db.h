@@ -96,6 +96,12 @@ class DBEntry {
     // owner of this workspace. Entries created by current tools store the username explicitly;
     // for legacy entries without that field, falls back to the dash heuristic (utils::getOwner).
     virtual string getUsername() const = 0;
+    // Authorize a caller against the owner of this entry: true if <user> owns it. Compares the
+    // stored `user` field exactly; legacy entries from databases written by older versions that
+    // lack that field fall back to the best-effort heuristic of getUsername(), so a migrated DB
+    // stays usable until each entry has been rewritten once. Tools MUST use this (the ID string
+    // "<user>-<name>" alone is ambiguous across the dash) to check ownership before mutating.
+    virtual bool belongsTo(const string& user) const = 0;
     virtual int getExtension() const = 0;
     virtual long getCreation() const = 0;
     virtual string getWSPath() const = 0;
@@ -134,9 +140,16 @@ class Database {
     // delete entry, can be a deleted one, wsID has to contain timestamp in that case
     virtual void deleteEntry(const WsID, const bool deleted) = 0;
 
-    // return a list of entries
+    // return a list of entries. The ID is a plain "<user>-<name>" concatenation, so the
+    // file pattern "<user>-<pattern>" also matches entries of users whose name starts with
+    // "<user>-" (caller "alice" sees the entries of "alice-bob"). With filter_owner=true,
+    // such foreign entries are dropped by checking each hit against its stored owner
+    // (belongsTo(), including its legacy fallback); user patterns containing a '*' (the "*"
+    // wildcard that admin tools pass for "everybody") and group workspace listings (which
+    // intentionally span owners) are not filtered. User-facing tools should pass true.
     virtual std::vector<WsID> matchPattern(const string pattern, const string user, const vector<string> groups,
-                                           const bool deleted, const bool groupworkspaces) = 0;
+                                           const bool deleted, const bool groupworkspaces,
+                                           const bool filter_owner = false) = 0;
 
     // create workspace directory according to the rules of this Db and return the name
     // has to fix all permissions

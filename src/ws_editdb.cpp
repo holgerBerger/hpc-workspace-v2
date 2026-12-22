@@ -288,7 +288,9 @@ int main(int argc, char** argv) {
             continue;
         }
 
-        auto matchlist = db->matchPattern(pattern, userpattern, {}, listexpired, false);
+        // filter_owner: a caller who is neither root nor admin must not match (and rewrite) the
+        // entries of a user whose name merely starts with their own ("alice" vs "alice-bob")
+        auto matchlist = db->matchPattern(pattern, userpattern, {}, listexpired, false, true);
 
         // Use thread pool to collect entries in parallel
         global_pool

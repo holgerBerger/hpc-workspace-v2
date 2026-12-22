@@ -240,7 +240,9 @@ void restore(const string name, const string target, const string username, cons
             continue;
         }
 
-        for (auto const& id : db->matchPattern(id_noowner, username, grouplist, true, false)) {
+        // filter_owner: the "<username>-<id_noowner>" glob can also hit entries of a user whose
+        // name starts with "<username>-" (see Database::matchPattern), do not offer those
+        for (auto const& id : db->matchPattern(id_noowner, username, grouplist, true, false, true)) {
             hits.push_back({fs, id});
         }
     }
@@ -281,6 +283,15 @@ void restore(const string name, const string target, const string username, cons
         source_entry = source_db->readEntry(name, true);
     } catch (DatabaseException& e) {
         spdlog::error("workspace does not exist!");
+        return;
+    }
+
+    // check_name() in main() can only compare the ID prefix, which is ambiguous across the dash:
+    // "alice" passes for the entry of "alice-bob". Now that the entry is read, authorize against
+    // its stored owner (legacy entries without a stored owner keep working via the heuristic
+    // fallback in belongsTo()). Only root may restore foreign workspaces.
+    if (!user::isRoot() && !source_entry->belongsTo(username)) {
+        spdlog::error("<{}> belongs to <{}>, not to you, only root can restore it.", name, source_entry->getUsername());
         return;
     }
 
@@ -377,6 +388,14 @@ void restore(const string name, const string target, const string username, cons
 
             try {
                 std::unique_ptr<DBEntry> entry(candiate_db->readEntry(fmt::format("{}-{}", username, target), false));
+                // the target is addressed by the same ambiguous "<user>-<name>" concatenation as
+                // the source: never restore into another user's workspace (legacy entries without
+                // a stored owner fall back to the heuristic in belongsTo())
+                if (!user::isRoot() && !entry->belongsTo(username)) {
+                    spdlog::warn("target workspace <{}> belongs to <{}>, not to you.", entry->getId(),
+                                 entry->getUsername());
+                    continue;
+                }
                 target_entry = std::move(entry);
                 targetpath = target_entry->getWSPath();
                 db = std::move(candiate_db);
@@ -620,7 +639,9 @@ int main(int argc, char** argv) {
             }
 
             try {
-                for (auto const& id : db->matchPattern(pattern, userpattern, grouplist, true, false)) {
+                // filter_owner: do not list (and do not leak details of) entries that only look
+                // like the caller's because of the ambiguous "<user>-<pattern>" glob
+                for (auto const& id : db->matchPattern(pattern, userpattern, grouplist, true, false, true)) {
                     fmt::println("{}", id);
                     if (!terse) {
                         auto pos = id.rfind("-") + 1;

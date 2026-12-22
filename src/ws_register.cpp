@@ -178,7 +178,10 @@ int main(int argc, char** argv) {
             spdlog::error(e.what());
             continue;
         }
-        for (auto const& id : db->matchPattern("*", username, grouplist, false, false)) {
+        // filter_owner: only link the user's own workspaces, not those of a user whose name
+        // starts with the same prefix ("alice" would otherwise link "alice-bob"'s workspace, and
+        // the stale-link cleanup below would then remove it again on every run)
+        for (auto const& id : db->matchPattern("*", username, grouplist, false, false, true)) {
             try {
                 std::unique_ptr<DBEntry> entry(db->readEntry(id, false));
                 if (entry) {

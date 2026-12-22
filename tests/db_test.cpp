@@ -241,6 +241,54 @@ comment: ""
         std::unique_ptr<DBEntry> entry2(db1->readEntry("user1-TEST1", false));
         REQUIRE(entry->getMailaddress() == "mail@box.com");
     }
+
+    SECTION("owner authorization (belongsTo)") {
+
+        // current-format entry whose ID is ambiguous for the prefix-user "zzz1"
+        {
+            std::ofstream e(ws1dbname / "zzz1-2-TESTA");
+            fmt::println(e, "workspace: /a/pathA\nuser: zzz1-2\nexpiration: 1734701876\nextensions: 0\nreminder: 0\n");
+        }
+        std::unique_ptr<DBEntry> withuser(db1->readEntry("zzz1-2-TESTA", false));
+        REQUIRE(withuser->belongsTo("zzz1-2"));
+        // the dash-prefix collision must NOT authorize the shorter user
+        REQUIRE_FALSE(withuser->belongsTo("zzz1"));
+        REQUIRE_FALSE(withuser->belongsTo("zzz1-3"));
+
+        // legacy entry without `user` field: the heuristic fallback keeps old DBs usable
+        {
+            std::ofstream l(ws1dbname / "zzz3-OLD");
+            fmt::println(l, "workspace: /a/pathB\nexpiration: 1734701876\nextensions: 0\nreminder: 0\n");
+        }
+        std::unique_ptr<DBEntry> legacy(db1->readEntry("zzz3-OLD", false));
+        REQUIRE(legacy->belongsTo("zzz3"));
+        REQUIRE_FALSE(legacy->belongsTo("zzz33"));
+    }
+
+    SECTION("matchPattern owner filter") {
+
+        {
+            std::ofstream e(ws1dbname / "zzz1-2-TESTA");
+            fmt::println(e, "workspace: /a/pathA\nuser: zzz1-2\nexpiration: 1734701876\nextensions: 0\nreminder: 0\n");
+        }
+        // without the filter, the glob "zzz1-*" also matches the entry of user "zzz1-2"
+        REQUIRE(db1->matchPattern("2-TESTA", "zzz1", vector<string>{}, false, false) == vector<string>{"zzz1-2-TESTA"});
+        // with the filter the foreign entry is dropped ...
+        REQUIRE(db1->matchPattern("2-TESTA", "zzz1", vector<string>{}, false, false, true).empty());
+        // ... but the real owner still sees it
+        REQUIRE(db1->matchPattern("TESTA", "zzz1-2", vector<string>{}, false, false, true) ==
+                vector<string>{"zzz1-2-TESTA"});
+        // wildcard user (the convention of the admin tools) is never filtered
+        REQUIRE(db1->matchPattern("TESTA", "*", vector<string>{}, false, false, true) ==
+                vector<string>{"zzz1-2-TESTA"});
+
+        // legacy entries without a stored owner pass the filter via the getOwner heuristic
+        {
+            std::ofstream l(ws1dbname / "zzz3-OLD");
+            fmt::println(l, "workspace: /a/pathB\nexpiration: 1734701876\nextensions: 0\nreminder: 0\n");
+        }
+        REQUIRE(db1->matchPattern("OLD", "zzz3", vector<string>{}, false, false, true) == vector<string>{"zzz3-OLD"});
+    }
 }
 
 TEST_CASE("rename entries in deleted area", "[db]") {
