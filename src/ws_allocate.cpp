@@ -264,7 +264,8 @@ void commandline(po::variables_map& opt, string& name, int& duration, string& fi
  *
  *  return true if ok and false if not
  */
-bool validateFsAndGroup(const Config& config, const po::variables_map& opt, const std::string username) {
+bool validateFsAndGroup(const Config& config, const po::variables_map& opt, const std::string username,
+                        ws::intent intent) {
     if (traceflag)
         spdlog::trace("validateFsAndGroup(username={})", username);
 
@@ -289,9 +290,10 @@ bool validateFsAndGroup(const Config& config, const po::variables_map& opt, cons
         }
     }
 
-    // if the user specifies a filesystem, he must be allowed to use it
+    // if the user specifies a filesystem, he must be allowed to use it for the operation
+    // being performed: extensions must be checked against EXTEND, not CREATE (secreview #3)
     if (opt.count("filesystem")) {
-        auto validfs = config.validFilesystems(username, aclgroupnames, ws::CREATE);
+        auto validfs = config.validFilesystems(username, aclgroupnames, intent);
         if (!canFind(validfs, opt["filesystem"].as<string>()) && getuid() != 0) {
             spdlog::error("You are not allowed to use the specified filesystem!");
             return false;
@@ -387,8 +389,13 @@ bool allocate(const Config& config, const po::variables_map& opt, int duration, 
     // (getUsername vs user_option) below still apply
     const auto aclgrouplist = user::getAclGroupList(username);
 
+    // ACL intent of this operation: extending must be authorized against EXTEND, new
+    // allocations against CREATE (secreview #3; the -x path used to check CREATE everywhere,
+    // bypassing "-fs:extend" denies with -F and blocking extend-only users up-front)
+    const ws::intent op_intent = extensionflag ? ws::EXTEND : ws::CREATE;
+
     // get valid filesystems to bail out if there is none
-    auto valid_filesystems = config.validFilesystems(username, aclgrouplist, ws::CREATE);
+    auto valid_filesystems = config.validFilesystems(username, aclgrouplist, op_intent);
 
     if (valid_filesystems.size() == 0) {
         spdlog::error("no valid filesystems in configuration, can not allocate");
@@ -398,7 +405,9 @@ bool allocate(const Config& config, const po::variables_map& opt, int duration, 
     // validate filesystem and group given on command line
     // NOTE: when -u was not given, validate against the calling user: an empty name matches no
     // user_acl entry and would deny access to any filesystem that has ACLs configured
-    if (!validateFsAndGroup(config, opt, user_option.empty() ? username : user_option)) {
+    // FIXME: with -u the subject is the target user even for extensions, so a non-root caller
+    // extending via -F is authorized against the target's rights, not the caller's (secreview #3)
+    if (!validateFsAndGroup(config, opt, user_option.empty() ? username : user_option, op_intent)) {
         // fmt::print(stderr, "Error  : aborting!\n");
         exit(-2);
     }
