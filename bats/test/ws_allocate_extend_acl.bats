@@ -71,7 +71,7 @@ EOF
 @test "ws_allocate -x -F is denied when no filesystem grants extend" {
   # pre-fix the up-front CREATE check passed this through and the extension succeeded
   acl_conf "\"$USER:list,use,create,release,restore\""
-  run ws_allocate --config "$conf" -x -F ws1 ACLEXTTARGET 8
+  run ws_allocate --yes --config "$conf" -x -F ws1 ACLEXTTARGET 8
   assert_failure
   assert_output --partial "no valid filesystems in configuration"
 }
@@ -80,7 +80,7 @@ EOF
   # extend denied on ws1 (deny wins over the all-intents grant), still granted on ws2,
   # so the up-front check passes and validateFsAndGroup must reject ws1 for EXTEND
   acl_conf "\"$USER\", \"-$USER:extend\"" "\"$USER\""
-  run ws_allocate --config "$conf" -x -F ws1 ACLEXTTARGET 8
+  run ws_allocate --yes --config "$conf" -x -F ws1 ACLEXTTARGET 8
   assert_failure
   assert_output --partial "You are not allowed to use the specified filesystem!"
 }
@@ -88,14 +88,14 @@ EOF
 @test "ws_allocate -x -F allows an extend-only user" {
   # pre-fix the up-front CREATE filesystem check blocked this with 255
   acl_conf "\"$USER:list,extend\""
-  run ws_allocate --config "$conf" -x -F ws1 ACLEXTTARGET 8
+  run ws_allocate --yes --config "$conf" -x -F ws1 ACLEXTTARGET 8
   assert_success
   assert_output --partial "extending workspace"
 }
 
 @test "ws_allocate -x without -F allows an extend-only user" {
   acl_conf "\"$USER:list,extend\""
-  run ws_allocate --config "$conf" -x ACLEXTTARGET 8
+  run ws_allocate --yes --config "$conf" -x ACLEXTTARGET 8
   assert_success
   assert_output --partial "extending workspace"
 }
@@ -103,7 +103,7 @@ EOF
 @test "new allocation still requires CREATE" {
   acl_conf "\"$USER:list,extend\""
   rm -f "/tmp/ws_acl_extend/ws1-db/${USER}-NEWNEEDSCREATE"
-  run ws_allocate --config "$conf" -F ws1 NEWNEEDSCREATE 5
+  run ws_allocate --yes --config "$conf" -F ws1 NEWNEEDSCREATE 5
   assert_failure
   assert_output --partial "no valid filesystems in configuration"
   assert_file_not_exist "/tmp/ws_acl_extend/ws1-db/${USER}-NEWNEEDSCREATE"
@@ -113,7 +113,7 @@ EOF
   # has create on ws2 but not ws1: the -F ws1 check must use the specific message
   acl_conf "\"$USER:list,extend\"" "\"$USER\""
   rm -f "/tmp/ws_acl_extend/ws1-db/${USER}-NEWFSFORBID"
-  run ws_allocate --config "$conf" -F ws1 NEWFSFORBID 5
+  run ws_allocate --yes --config "$conf" -F ws1 NEWFSFORBID 5
   assert_failure
   assert_output --partial "You are not allowed to use the specified filesystem!"
   assert_file_not_exist "/tmp/ws_acl_extend/ws1-db/${USER}-NEWFSFORBID"
