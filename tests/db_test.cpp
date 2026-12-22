@@ -543,6 +543,74 @@ comment: "{}"
         }
     }
 
+    SECTION("release collision avoidance and unrelease rollback") {
+        auto make_live = [&](const std::string& base) {
+            std::ofstream e(dbdir / base);
+            fmt::println(e,
+                         R"yaml(
+workspace: {}
+expiration: 1734701876
+extensions: 3
+reminder: 0
+mailaddress: ""
+comment: "rel"
+)yaml",
+                         (spacedir / base).string());
+            e.close();
+            fs::create_directories(spacedir / base);
+        };
+
+        // collision in workspace deleted dir bumps timestamp instead of causing split-brain
+        make_live("u-R1");
+        fs::create_directories(ws_removed / "u-R1-3000");
+        fs::create_directories(db_removed / "u-R1-3001");
+        {
+            std::unique_ptr<DBEntry> entry(db->readEntry("u-R1", false));
+            time_t ts = 3000;
+            REQUIRE_NOTHROW(entry->release(ts));
+            REQUIRE(ts == 3002);
+            REQUIRE_FALSE(fs::exists(dbdir / "u-R1"));
+            REQUIRE(fs::exists(db_removed / "u-R1-3002"));
+
+            // rollback restores active entry and clears released timestamp
+            REQUIRE_NOTHROW(entry->unrelease());
+            REQUIRE(fs::exists(dbdir / "u-R1"));
+            REQUIRE_FALSE(fs::exists(db_removed / "u-R1-3002"));
+        }
+        std::unique_ptr<DBEntry> restored(db->readEntry("u-R1", false));
+        REQUIRE(restored->getReleaseTime() == 0);
+    }
+
+    SECTION("unexpire rolls back expire move and expired timestamp") {
+        std::ofstream e(dbdir / "u-EXR");
+        fmt::println(e,
+                     R"yaml(
+workspace: {}
+expiration: 1734701876
+extensions: 3
+reminder: 0
+mailaddress: ""
+comment: "exr"
+)yaml",
+                     (spacedir / "u-EXR").string());
+        e.close();
+        fs::create_directories(spacedir / "u-EXR");
+
+        {
+            std::unique_ptr<DBEntry> entry(db->readEntry("u-EXR", false));
+            REQUIRE(entry->expire("4000") == "4000");
+            REQUIRE_FALSE(fs::exists(dbdir / "u-EXR"));
+            REQUIRE(fs::exists(db_removed / "u-EXR-4000"));
+            REQUIRE(entry->getExpired() > 0);
+
+            REQUIRE_NOTHROW(entry->unexpire());
+            REQUIRE(fs::exists(dbdir / "u-EXR"));
+            REQUIRE_FALSE(fs::exists(db_removed / "u-EXR-4000"));
+        }
+        std::unique_ptr<DBEntry> restored(db->readEntry("u-EXR", false));
+        REQUIRE(restored->getExpired() == 0);
+    }
+
     SECTION("writeEntry restores the previous SIGINT handler") {
         // writeEntry ignores SIGINT while writing and must hand back whatever handler the
         // caller had, not clobber it with SIG_DFL (previously leaked on early exits/throws)

@@ -79,6 +79,9 @@ class DBEntry {
     virtual void renameAsExpired(const WsID& new_id) = 0;
     // change release date (mark as released and not expired) and write updated entry and move entry
     virtual void release(time_t& timestamp) = 0;
+    // roll back release() if moving the workspace directory failed: restore released field and
+    // move the DB entry back from the deleted area to the live area. Throws DatabaseException on failure.
+    virtual void unrelease() = 0;
     // set expired (not released) can be called by root only
     // Moves the DB entry to <deleted>/<id>-<timestamp>; on a name collision (another expirer run
     // in the same second, a clock step) uses the next free timestamp instead, so it never silently
@@ -86,6 +89,9 @@ class DBEntry {
     // common no-collision path); the caller must move the workspace directory to the same suffix.
     // Throws DatabaseException if the timestamp is not a plain number or no free name exists.
     virtual std::string expire(const std::string timestamp) = 0;
+    // roll back expire() if moving the workspace directory failed: restore expired field and
+    // move the DB entry back from the deleted area to the live area. Throws DatabaseException on failure.
+    virtual void unexpire() = 0;
 
     // consume an extension (writes entry back)
     virtual void useExtension(const long expiration, const string mail, const int reminder, const string comment) = 0;

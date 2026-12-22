@@ -865,60 +865,153 @@ void DBEntryV1::renameAsExpired(const WsID& new_id) {
 
 // change release date (mark as released and not expired)
 // write DB entry
-// move DB entry to releases entries
+// move DB entry to released entries, choosing a collision-free name across both DB and workspace deleted dirs
 void DBEntryV1::release(time_t& timestamp_time) {
     if (traceflag)
         spdlog::trace("release({})", timestamp_time);
 
-    // TODO: is this ctrl-c save? should it be ignored for all of this?
-    // probably ok, even if there is some partial state, ws_expirer would deal with it
-
-    string timestamp = fmt::format("{}", timestamp_time);
-
-    released = time(NULL); // now
-    writeEntry();
+    if (timestamp_time <= 0) {
+        throw DatabaseException(fmt::format("refusing to release {}: invalid timestamp {}", id, timestamp_time));
+    }
 
     auto wsconfig = parent_db->getconfig()->getFsConfig(filesystem);
-    cppfs::path dbtarget = cppfs::path(wsconfig.database) / cppfs::path(wsconfig.deletedPath) /
-                           cppfs::path(fmt::format("{}-{}", id, timestamp));
+    auto db_deleted_dir = cppfs::path(wsconfig.database) / wsconfig.deletedPath;
+    auto ws_deleted_dir = cppfs::path(workspace).remove_filename() / wsconfig.deletedPath;
+
+    const uid_t dbuid = parent_db->getconfig()->dbuid();
+    struct CapGuard {
+        uid_t uid;
+        bool active = false;
+        ~CapGuard() {
+            if (active)
+                caps.lower_cap({CAP_DAC_OVERRIDE, CAP_FOWNER}, uid, utils::SrcPos(__FILE__, __LINE__, __func__));
+        }
+        void raise() {
+            caps.raise_cap({CAP_FOWNER, CAP_DAC_OVERRIDE}, utils::SrcPos(__FILE__, __LINE__, __func__));
+            active = true;
+        }
+        void lower() {
+            if (active) {
+                caps.lower_cap({CAP_DAC_OVERRIDE, CAP_FOWNER}, uid, utils::SrcPos(__FILE__, __LINE__, __func__));
+                active = false;
+            }
+        }
+    } cap_guard{dbuid};
+
+    // Find a free "<id>-<ts>" name in both deleted areas before mutating the DB entry,
+    // so an existing file/dir/dangling-symlink is never overwritten and a failure leaves
+    // the live entry untouched.
+    const int maxtries = 1000;
+    time_t used_ts = 0;
+    cppfs::path dbtarget;
+    for (int i = 0; i < maxtries; i++) {
+        time_t candidate_ts = timestamp_time + i;
+        WsID candidate = fmt::format("{}-{}", id, candidate_ts);
+
+        cap_guard.raise();
+        bool ws_taken = nameTaken(ws_deleted_dir / candidate);
+
+        // for filesystem with root_squash, we need to be DB user here (uid and gid as a pair)
+        caps.become_db(utils::SrcPos(__FILE__, __LINE__, __func__));
+        bool db_taken = nameTaken(db_deleted_dir / candidate);
+        cap_guard.lower();
+
+        if (!ws_taken && !db_taken) {
+            used_ts = candidate_ts;
+            dbtarget = db_deleted_dir / candidate;
+            break;
+        }
+    }
+    if (used_ts == 0) {
+        throw DatabaseException(fmt::format("no free name found to release {} after {} tries", id, maxtries));
+    }
+    timestamp_time = used_ts;
 
     if (debugflag)
         spdlog::debug("dbtarget={}", dbtarget.string());
 
-    caps.raise_cap({CAP_FOWNER, CAP_DAC_OVERRIDE}, utils::SrcPos(__FILE__, __LINE__, __func__));
+    const long prev_released = released;
+    const string prev_dbfilepath = dbfilepath;
 
-    // for filesystem with root_squash, we need to be DB user here (uid and gid as a pair)
-    caps.become_db(utils::SrcPos(__FILE__, __LINE__, __func__));
-
-    // check if target exists, as std::filesystem::rename does delete target if it exists
-    // in case of collision, delay and wait for 1s resolution (but increment to avoid glitches)
-    if (cppfs::exists(dbtarget)) {
-        spdlog::info("delaying to avoid name collision");
-        sleep(1);
-        timestamp_time++;
-        timestamp = fmt::format("{}", timestamp_time);
-        // create name again with new timestamp
-        dbtarget = cppfs::path(wsconfig.database) / cppfs::path(wsconfig.deletedPath) /
-                   cppfs::path(fmt::format("{}-{}", id, timestamp));
-    }
+    released = time(NULL); // now
+    writeEntry();
 
     // do the rename with collision free name
-    try {
+    cap_guard.raise();
+    caps.become_db(utils::SrcPos(__FILE__, __LINE__, __func__));
+    if (debugflag)
+        spdlog::debug("rename({}, {})", prev_dbfilepath, dbtarget.string());
+    std::error_code ec;
+    cppfs::rename(prev_dbfilepath, dbtarget, ec);
+    cap_guard.lower();
+
+    if (ec) {
         if (debugflag)
-            spdlog::debug("rename({}, {})", dbfilepath, dbtarget.string());
-        cppfs::rename(dbfilepath, dbtarget);
-        dbfilepath = dbtarget.string(); // entry knows now the new name, for remove, but is not persistent
-    } catch (const std::filesystem::filesystem_error& e) {
-        auto euid = geteuid();
-        caps.lower_cap({CAP_DAC_OVERRIDE, CAP_FOWNER}, parent_db->getconfig()->dbuid(),
-                       utils::SrcPos(__FILE__, __LINE__, __func__));
-        if (debugflag)
-            spdlog::error("{} (euid={})", e.what(), euid);
+            spdlog::error("{} ({})", ec.message(), prev_dbfilepath);
+        // restore pre-release state on the live entry before throwing
+        released = prev_released;
+        try {
+            writeEntry();
+        } catch (const std::exception& we) {
+            spdlog::error("could not restore live DB entry {} after failed move: {}", prev_dbfilepath, we.what());
+        }
         throw DatabaseException("database entry could not be deleted!");
     }
 
-    caps.lower_cap({CAP_DAC_OVERRIDE, CAP_FOWNER}, parent_db->getconfig()->dbuid(),
-                   utils::SrcPos(__FILE__, __LINE__, __func__));
+    rollback_released = prev_released;
+    rollback_dbfilepath = prev_dbfilepath;
+    dbfilepath = dbtarget.string(); // entry knows now the new name, for remove/unrelease
+}
+
+// roll back release() when moving the workspace directory failed, so a live directory is
+// never stranded without an active DB entry (which ws_expirer would delete as stray)
+void DBEntryV1::unrelease() {
+    if (traceflag)
+        spdlog::trace("unrelease()");
+
+    if (rollback_dbfilepath.empty() || dbfilepath == rollback_dbfilepath) {
+        throw DatabaseException(fmt::format("entry {} has no pending release move to roll back", id));
+    }
+
+    const uid_t dbuid = parent_db->getconfig()->dbuid();
+    caps.raise_cap({CAP_FOWNER, CAP_DAC_OVERRIDE}, utils::SrcPos(__FILE__, __LINE__, __func__));
+    caps.become_db(utils::SrcPos(__FILE__, __LINE__, __func__));
+    bool live_taken = false;
+    std::exception_ptr check_err;
+    try {
+        live_taken = nameTaken(rollback_dbfilepath);
+    } catch (...) {
+        check_err = std::current_exception();
+    }
+    caps.lower_cap({CAP_DAC_OVERRIDE, CAP_FOWNER}, dbuid, utils::SrcPos(__FILE__, __LINE__, __func__));
+    if (check_err)
+        std::rethrow_exception(check_err);
+    if (live_taken) {
+        throw DatabaseException(
+            fmt::format("cannot roll back DB entry {} -> {}: target already exists", dbfilepath, rollback_dbfilepath));
+    }
+
+    // restore the `released` field while the file is still in the deleted area, then move it back
+    released = rollback_released;
+    writeEntry();
+
+    caps.raise_cap({CAP_FOWNER, CAP_DAC_OVERRIDE}, utils::SrcPos(__FILE__, __LINE__, __func__));
+    caps.become_db(utils::SrcPos(__FILE__, __LINE__, __func__));
+    if (debugflag)
+        spdlog::debug("rollback rename({}, {})", dbfilepath, rollback_dbfilepath);
+    std::error_code ec;
+    cppfs::rename(dbfilepath, rollback_dbfilepath, ec);
+    caps.lower_cap({CAP_DAC_OVERRIDE, CAP_FOWNER}, dbuid, utils::SrcPos(__FILE__, __LINE__, __func__));
+
+    if (ec) {
+        throw DatabaseException(
+            fmt::format("rollback of DB entry failed ({}). REPAIR MANUALLY: rename {} to {}, otherwise ws_expirer "
+                        "removes the workspace as stray!",
+                        ec.message(), dbfilepath, rollback_dbfilepath));
+    }
+
+    dbfilepath = rollback_dbfilepath;
+    rollback_dbfilepath.clear();
 }
 
 // set expired (not released)
@@ -974,24 +1067,69 @@ std::string DBEntryV1::expire(const std::string timestamp) {
 
     // DB part
 
+    const long prev_expired = expired;
+    const string prev_dbfilepath = dbfilepath;
+
     // update expired entry so we can later see when this was expired by this method
     expired = time(0L); // insteaf of making long from string again, just get time again as in caller
     writeEntry(true); // the option makes sure the writeEntry does not drop privileges, this is important for ws_expirer
                       // which is run as root or user but has to capabilities to drop
 
     // filesystem part
-    try {
+    if (debugflag)
+        spdlog::debug("rename({}, {})", prev_dbfilepath, dbtarget.string());
+    std::error_code ec;
+    cppfs::rename(prev_dbfilepath, dbtarget, ec);
+    if (ec) {
         if (debugflag)
-            spdlog::debug("rename({}, {})", dbfilepath, dbtarget.string());
-        cppfs::rename(dbfilepath, dbtarget);
-        dbfilepath = dbtarget.string(); // entry knows now the new name, for remove, but is not persistent
-    } catch (const std::filesystem::filesystem_error& e) {
-        if (debugflag)
-            spdlog::error("{}", e.what());
+            spdlog::error("{}", ec.message());
+        expired = prev_expired;
+        try {
+            writeEntry(true);
+        } catch (const std::exception& we) {
+            spdlog::error("could not restore live DB entry {} after failed move: {}", prev_dbfilepath, we.what());
+        }
         throw DatabaseException("database entry could not be deleted!");
     }
 
+    rollback_expired = prev_expired;
+    rollback_dbfilepath = prev_dbfilepath;
+    dbfilepath = dbtarget.string(); // entry knows now the new name, for remove/unexpire
+
     return used_ts;
+}
+
+// roll back expire() when moving the workspace directory failed, so a live directory is
+// never stranded without an active DB entry (which ws_expirer would delete as stray)
+void DBEntryV1::unexpire() {
+    if (traceflag)
+        spdlog::trace("unexpire()");
+
+    if (rollback_dbfilepath.empty() || dbfilepath == rollback_dbfilepath) {
+        throw DatabaseException(fmt::format("entry {} has no pending expire move to roll back", id));
+    }
+    if (nameTaken(rollback_dbfilepath)) {
+        throw DatabaseException(
+            fmt::format("cannot roll back DB entry {} -> {}: target already exists", dbfilepath, rollback_dbfilepath));
+    }
+
+    // restore the `expired` field while still in the deleted area, then rename back
+    expired = rollback_expired;
+    writeEntry(true);
+
+    if (debugflag)
+        spdlog::debug("rollback rename({}, {})", dbfilepath, rollback_dbfilepath);
+    std::error_code ec;
+    cppfs::rename(dbfilepath, rollback_dbfilepath, ec);
+    if (ec) {
+        throw DatabaseException(
+            fmt::format("rollback of DB entry failed ({}). REPAIR MANUALLY: rename {} to {}, otherwise ws_expirer "
+                        "removes the workspace as stray!",
+                        ec.message(), dbfilepath, rollback_dbfilepath));
+    }
+
+    dbfilepath = rollback_dbfilepath;
+    rollback_dbfilepath.clear();
 }
 
 // remove DB entry
@@ -1004,9 +1142,14 @@ void DBEntryV1::remove() {
     if (debugflag)
         spdlog::debug("deleting db entry file {}", dbfilepath);
 
-    cppfs::remove(dbfilepath);
+    std::error_code ec;
+    cppfs::remove(dbfilepath, ec);
 
     caps.lower_cap({CAP_DAC_OVERRIDE}, getConfig()->dbuid(), utils::SrcPos(__FILE__, __LINE__, __func__));
+
+    if (ec) {
+        throw DatabaseException(fmt::format("could not remove DB entry {}: {}", dbfilepath, ec.message()));
+    }
 
     syslog(LOG_INFO, "removed db entry <%s> for user <%s>.", id.c_str(), user::getUsername().c_str());
 }

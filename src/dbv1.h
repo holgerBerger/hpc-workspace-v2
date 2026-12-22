@@ -71,6 +71,10 @@ class DBEntryV1 : public DBEntry {
     string comment;     // some user defined comment
     string acctcode;    // account code for billing, for v1 compatibility only
     string dbfilepath;  // if read from DB, this is the location to write to
+    // state saved by release()/expire() for rollback when moving the workspace dir fails
+    long rollback_released = 0;
+    long rollback_expired = 0;
+    string rollback_dbfilepath;
 
   public:
     // simple constructor to read from file
@@ -96,9 +100,13 @@ class DBEntryV1 : public DBEntry {
     // rename DB entry and workspace directory in the deleted area, see db.h
     void renameAsExpired(const WsID& new_id);
     // change release date (mark as released and not expired) and write updated entry and move entry
-    void release(time_t& timestamp);
+    void release(time_t& timestamp) override;
+    // roll back release(), see db.h
+    void unrelease() override;
     // set expired (not released) can be called by root only
     std::string expire(const std::string timestamp) override;
+    // roll back expire(), see db.h
+    void unexpire() override;
     // write entry to DB after update (read with readEntry) or creation
     void writeEntry(const bool calledasroot = false);
     // remove entry from DB

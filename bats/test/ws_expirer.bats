@@ -4,7 +4,8 @@ setup() {
 }
 
 teardown() {
-    rm -rf /tmp/ws_expspace /tmp/ws_expspace.conf
+    chmod -R u+rwx /tmp/ws_expatomic 2>/dev/null || true
+    rm -rf /tmp/ws_expspace /tmp/ws_expspace.conf /tmp/ws_expatomic /tmp/ws_expatomic.conf
 }
 
 @test "ws_expirer present" {
@@ -712,4 +713,77 @@ exp_expire() {
     assert_output --regexp 'expiring .*-EXPS_S'
     refute_output --regexp 'expiring .*-EXPS_O'
     assert_dir_exists "/tmp/ws_expspace/other/${USER}-EXPS_O"
+}
+
+exp_atomic_conf() {
+    local keeptime="${1:-7}"
+    conf=/tmp/ws_expatomic.conf
+    rm -rf /tmp/ws_expatomic "$conf"
+    mkdir -p /tmp/ws_expatomic/db/.removed /tmp/ws_expatomic/sp/.removed
+    echo expat > /tmp/ws_expatomic/db/.ws_db_magic
+    cat > "$conf" <<EOF
+admins: [root]
+adminmail: [root@a.com]
+clustername: bats
+dbgid: $(id -g)
+dbuid: $(id -u)
+duration: 10
+maxextensions: 3
+smtphost: localhost
+mail_from: root@localhost
+default: expat
+expirerlogpath: /tmp/ws_expirer.log
+deldirtimeout: 1
+workspaces:
+  expat:
+    database: /tmp/ws_expatomic/db
+    deleted: .removed
+    keeptime: $keeptime
+    spaces: [/tmp/ws_expatomic/sp]
+EOF
+}
+
+@test "ws_expirer rolls back DB expiration when workspace directory move fails" {
+    exp_atomic_conf 7
+    wsdir=$(ws_allocate --config "$conf" EXP_MVFAIL 1)
+    touch -m -d "2000-01-01" "$wsdir"
+    ws_editdb --config "$conf" --not-kidding --add-time -5 EXP_MVFAIL > /dev/null
+    chmod 0500 /tmp/ws_expatomic/sp/.removed
+
+    run ws_expirer --config "$conf" -c
+    assert_success
+    assert_output --partial "rolling back DB expiration"
+
+    # live DB entry and workspace directory are preserved; no split-brain entry in .removed
+    assert_file_exists "/tmp/ws_expatomic/db/${USER}-EXP_MVFAIL"
+    [ -z "$(ls -A /tmp/ws_expatomic/db/.removed/)" ]
+    assert_dir_exists "$wsdir"
+
+    # restoring permissions lets the next run expire it normally (not as a stray!)
+    chmod 0700 /tmp/ws_expatomic/sp/.removed
+    run ws_expirer --config "$conf" -c
+    assert_success
+    refute_output --partial "stray workspace"
+    assert_output --regexp 'expiring .*-EXP_MVFAIL'
+    assert_file_not_exist "/tmp/ws_expatomic/db/${USER}-EXP_MVFAIL"
+    assert_dir_not_exists "$wsdir"
+}
+
+@test "ws_expirer skips directory removal when DB deleteEntry fails" {
+    exp_atomic_conf 0
+    wsdir=$(ws_allocate --config "$conf" EXP_DBDELFAIL 1)
+    ws_editdb --config "$conf" --not-kidding --add-time -5 EXP_DBDELFAIL > /dev/null
+    run ws_expirer --config "$conf" -c
+    assert_success
+
+    sed -i "s/^expired: .*/expired: 1000000000/" "/tmp/ws_expatomic/db/.removed/${USER}-EXP_DBDELFAIL-"*
+    chmod 0500 /tmp/ws_expatomic/db/.removed
+
+    run ws_expirer --config "$conf" -c
+    assert_success
+    assert_output --partial "failed to delete DB entry"
+    assert_output --partial "skipping directory deletion"
+    # both DB entry and deleted workspace directory remain intact
+    [ -n "$(ls -A /tmp/ws_expatomic/db/.removed/)" ]
+    [ -n "$(ls -A /tmp/ws_expatomic/sp/.removed/)" ]
 }
