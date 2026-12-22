@@ -61,6 +61,13 @@ configured filesystems are processed.
 .TP
 \-s, \-\-space SINGLE_SPACE
 process only the specified workspace space (path of a single space directory).
+The space must be configured exactly as in the \fIspaces\fR list of a
+workspace (filesystem) section. The filter applies to all phases of a
+run: stray directory cleanup, expiration of active workspaces and
+deletion of released or expired workspaces; workspaces in any other
+space of the same filesystem are left untouched. If no (selected)
+filesystem contains this space, the run aborts with an error before any
+change is made.
 .TP
 \-c, \-\-cleaner
 enable cleaner mode: actually perform deletions instead of dry-run.

@@ -632,8 +632,11 @@ static clean_stray_result_t clean_stray_directories(const Config& config, const 
 
 // expire workspace DB entries and moves the workspace to deleted directory
 // deletes expired workspace in second phase
-static expire_result_t expire_workspaces(const Config& config, const string fs, const bool dryrun,
-                                         morbid_db_files_t& morbid_db_files) {
+// if single_space is not empty, only workspaces stored directly in that space are expired
+// or deleted; entries of the other spaces of the same filesystem are left untouched
+// (secreview #4: the -s option must restrict all phases of the run, not only stray cleanup)
+static expire_result_t expire_workspaces(const Config& config, const string fs, const std::string& single_space,
+                                         const bool dryrun, morbid_db_files_t& morbid_db_files) {
 
     expire_result_t result = {0, 0, 0, 0, 0, 0, 0};
 
@@ -678,7 +681,6 @@ static expire_result_t expire_workspaces(const Config& config, const string fs, 
 
     // search expired active workspaces in DB
     for (auto const& id : db->matchPattern("*", "*", {}, false, false)) {
-        result.active_seen++;
         std::unique_ptr<DBEntry> dbentry;
         // error logic first, we skip all loop body in case of bad entry
         try {
@@ -695,7 +697,13 @@ static expire_result_t expire_workspaces(const Config& config, const string fs, 
             continue;
         }
 
+        // -s: the stored "workspace" field is the live path <space>/<id>, so its parent
+        // directory identifies the space; skip entries of all other spaces (secreview #4)
+        if (!single_space.empty() && cppfs::path(dbentry->getWSPath()).parent_path() != cppfs::path(single_space))
+            continue;
+
         // entry is good
+        result.active_seen++;
 
         auto expiration = dbentry->getExpiration();
 
@@ -830,7 +838,6 @@ static expire_result_t expire_workspaces(const Config& config, const string fs, 
 
     // search in DB for expired/released workspaces for those over keeptime to delete them
     for (auto const& id : db->matchPattern("*", "*", {}, true, false)) {
-        result.inactive_seen++;
         std::unique_ptr<DBEntry> dbentry;
         try {
             dbentry = std::unique_ptr<DBEntry>(db->readEntry(id, true));
@@ -845,6 +852,13 @@ static expire_result_t expire_workspaces(const Config& config, const string fs, 
             morbid_db_files.add(std::pair(id, fmt::format("database exeption, filesystem: {}", fs)));
             continue;
         }
+
+        // -s: released or expired entries keep the live workspace path in the DB, so the
+        // parent directory still identifies the space the workspace lived in (secreview #4)
+        if (!single_space.empty() && cppfs::path(dbentry->getWSPath()).parent_path() != cppfs::path(single_space))
+            continue;
+
+        result.inactive_seen++;
 
         long releasetime;
         // we take the bigger one here, expired is 0 initialized and should remain 0 till expirer touches it
@@ -983,7 +997,7 @@ int main(int argc, char** argv) {
         ("help,h", "produce help message")
         ("version,V", "show version")
         ("filesystems,F", po::value<string>(&filesystem), "filesystems/workspaces to delete from, comma separated")
-        ("space,s", po::value<string>(&single_space), "path of a single space that should be deleted")
+        ("space,s", po::value<string>(&single_space), "process only this workspace space (path as configured)")
         ("cleaner,c", "no dry-run mode")
         ("summary-mail,M", "send summary mail to admin after run")
         ("config", po::value<string>(&configfile), "path to configfile");
@@ -1083,6 +1097,23 @@ int main(int argc, char** argv) {
         spdlog::debug("fslist: {}", fslist);
     }
 
+    // -s: an unknown space is a usage error: reject it before any mutation and process
+    // only the filesystem(s) that actually contain the space (secreview #4)
+    if (!single_space.empty()) {
+        std::vector<std::string> spacefslist;
+        for (const auto& fs : fslist) {
+            if (canFind(config.getFsConfig(fs).spaces, single_space)) {
+                spacefslist.push_back(fs);
+            }
+        }
+        if (spacefslist.empty()) {
+            spdlog::error("space {} is not a configured space of any processed filesystem, aborting", single_space);
+            exit(1); // usage error, like commandline parse failures
+        }
+        fslist = spacefslist;
+        spdlog::info("restricting run to filesystem(s) {} containing space {}", fslist, single_space);
+    }
+
     spdlog::info("==== WS_EXPIRER {}RUN START {} =====", dryrun ? "DRY" : "", utils::ctime(std::time(nullptr)));
 
     if (cleanermode) {
@@ -1115,7 +1146,7 @@ int main(int argc, char** argv) {
     expire_result_t total_expire = {0, 0, 0, 0, 0, 0, 0};
     expire_result_t fs_expire;
     for (auto const& fs : fslist) {
-        fs_expire = expire_workspaces(config, fs, dryrun, morbid_db_files);
+        fs_expire = expire_workspaces(config, fs, single_space, dryrun, morbid_db_files);
         expire_stats.emplace_back(fs, fs_expire);
         total_expire += fs_expire;
     }
