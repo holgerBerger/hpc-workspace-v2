@@ -197,8 +197,9 @@ bool check_name(const string name, const string real_username) {
 
 void restore(const string name, const string target, const string username, const Config& config,
              const string filesystem, const bool deletedata) {
-    // list of groups of this process
-    auto grouplist = user::getGrouplist();
+    // groups for ACL evaluation: session groups ∪ NSS memberships of the real caller, never
+    // of the (attacker controlled) -u subject - see user.cpp for the rationale
+    auto grouplist = user::getAclGroupList(user::getUsername());
 
     // split the name in username, name and timestamp
     // remove the username prefix to get id_noowner
@@ -595,8 +596,8 @@ int main(int argc, char** argv) {
     openlog("ws_restore", 0, LOG_USER); // SYSLOG
 
     if (listflag) {
-        // list of groups of this process
-        auto grouplist = user::getGrouplist();
+        // groups for ACL evaluation: session groups ∪ NSS memberships of the real caller
+        auto grouplist = user::getAclGroupList(user::getUsername());
 
         // where to list from?
         // NOTE: ACLs must be evaluated against the calling user, never against the

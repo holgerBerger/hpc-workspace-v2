@@ -440,8 +440,10 @@ int main(int argc, char** argv) {
         userpattern = username;
     }
 
-    // list of groups of this process
-    auto grouplist = user::getGrouplist();
+    // groups for ACL and group-workspace visibility: session groups ∪ NSS memberships of the
+    // real caller (user::getAclGroupList), so a deny entry for a group that exists only in the
+    // group database and not in the (stale or reduced) session token can not be bypassed
+    auto grouplist = user::getAclGroupList(username);
 
     // list of fileystems or list of workspaces
     if (listfilesystems) { // -l

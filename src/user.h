@@ -54,6 +54,10 @@ std::string getGroupname(const std::string& username);
 std::vector<std::string> getGrouplist();
 // return a list of groupnames for a given user
 std::vector<std::string> getUserGroupList(const std::string& username);
+// return the group list to evaluate configuration ACLs against: the session groups of the
+// current process unioned with the current NSS group memberships of the given (real, calling)
+// user.  See the comment at the definition for why the session list alone is not sufficient.
+std::vector<std::string> getAclGroupList(const std::string& username);
 
 } // namespace user
 

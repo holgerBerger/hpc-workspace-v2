@@ -195,7 +195,10 @@ void commandline(po::variables_map& opt, string& name, int& duration, string& fi
 
     // check if expiration mail is enabled for any filesystem
     bool fs_expiration_mail = false;
-    for (const auto& fs : config.validFilesystems(user, user::getGrouplist(), ws::CREATE)) {
+    // NOTE: ACLs are always evaluated against the real calling user, never against the
+    // (option, possibly empty) -u value; the NSS-union group list keeps deny entries for
+    // groups that exist only in the group database visible to the stale session list
+    for (const auto& fs : config.validFilesystems(user, user::getAclGroupList(user::getUsername()), ws::CREATE)) {
         fs_expiration_mail = fs_expiration_mail || config.getFsConfig(fs).expirationmail;
     }
 
@@ -265,8 +268,12 @@ bool validateFsAndGroup(const Config& config, const po::variables_map& opt, cons
     if (traceflag)
         spdlog::trace("validateFsAndGroup(username={})", username);
 
+    // session groups: the groups this process can really act with right now, used for the
+    // -g group assignment checks below
     // auto groupnames=getgroupnames(username); // FIXME:  use getGrouplist ?
     auto groupnames = user::getGrouplist();
+    // NSS-union groups: full set for filesystem ACL evaluation (see user::getAclGroupList)
+    auto aclgroupnames = user::getAclGroupList(user::getUsername());
 
     // if a group was given, check if a valid group was given
     if (opt.count("groupreadable") && opt["groupreadable"].as<string>() != "") {
@@ -284,7 +291,7 @@ bool validateFsAndGroup(const Config& config, const po::variables_map& opt, cons
 
     // if the user specifies a filesystem, he must be allowed to use it
     if (opt.count("filesystem")) {
-        auto validfs = config.validFilesystems(username, groupnames, ws::CREATE);
+        auto validfs = config.validFilesystems(username, aclgroupnames, ws::CREATE);
         if (!canFind(validfs, opt["filesystem"].as<string>()) && getuid() != 0) {
             spdlog::error("You are not allowed to use the specified filesystem!");
             return false;
@@ -375,9 +382,13 @@ bool allocate(const Config& config, const po::variables_map& opt, int duration, 
     long exp;
 
     std::string username = user::getUsername(); // current user
+    // groups for ACL evaluation: session groups ∪ NSS memberships of the real caller
+    // (user::getAclGroupList), computed once; the FIXME notes about the ACL *subject*
+    // (getUsername vs user_option) below still apply
+    const auto aclgrouplist = user::getAclGroupList(username);
 
     // get valid filesystems to bail out if there is none
-    auto valid_filesystems = config.validFilesystems(user::getUsername(), user::getGrouplist(), ws::CREATE);
+    auto valid_filesystems = config.validFilesystems(username, aclgrouplist, ws::CREATE);
 
     if (valid_filesystems.size() == 0) {
         spdlog::error("no valid filesystems in configuration, can not allocate");
@@ -399,21 +410,18 @@ bool allocate(const Config& config, const po::variables_map& opt, int duration, 
         searchlist.push_back(opt["filesystem"].as<string>());
     } else {
         if (extensionflag)
-            searchlist =
-                config.validFilesystems(user::getUsername(), user::getGrouplist(),
-                                        ws::EXTEND); // FIXME: getUsername or user_option? getGrouplist uses current uid
+            searchlist = config.validFilesystems(username, aclgrouplist,
+                                                 ws::EXTEND); // FIXME: getUsername or user_option?
         else
-            searchlist =
-                config.validFilesystems(user::getUsername(), user::getGrouplist(),
-                                        ws::CREATE); // FIXME: getUsername or user_option? getGrouplist uses current uid
+            searchlist = config.validFilesystems(username, aclgrouplist,
+                                                 ws::CREATE); // FIXME: getUsername or user_option?
     }
 
     //
     // check if there is already too many workspaces
     //
     if (config.maxuserworkspaces() > 0) {
-        auto grouplist = user::getGrouplist();
-        if (countWorkspaces(config, username, grouplist) > config.maxuserworkspaces()) {
+        if (countWorkspaces(config, username, aclgrouplist) > config.maxuserworkspaces()) {
             spdlog::error("too many workspaces for user <{}>, exceeding per-user limit of {}, failing.", username,
                           config.maxuserworkspaces());
             syslog(LOG_ERR, "user <%s> exceeding workspace number limit", username.c_str());

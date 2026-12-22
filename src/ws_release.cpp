@@ -159,8 +159,9 @@ bool validateFs(const Config& config, const po::variables_map& opt, const std::s
     if (traceflag)
         spdlog::trace("validateFsAndGroup(username={})", username);
 
+    // NSS-union group list of the real caller for ACL evaluation (user::getAclGroupList);
     // auto groupnames=getgroupnames(username); // FIXME:  use getGrouplist ?
-    auto groupnames = user::getGrouplist();
+    auto groupnames = user::getAclGroupList(user::getUsername());
 
     // if the user specifies a filesystem, he must be allowed to use it
     if (opt.count("filesystem")) {
@@ -184,9 +185,11 @@ bool release(const Config& config, const po::variables_map& opt, string filesyst
         spdlog::trace("release({}, {}, {}, {})", filesystem, name, user_option, deletedata);
 
     std::string username = user::getUsername(); // current user
+    // groups for ACL evaluation: session groups ∪ NSS memberships of the real caller
+    const auto aclgrouplist = user::getAclGroupList(username);
 
     // get valid filesystems to bail out if there is none
-    auto valid_filesystems = config.validFilesystems(user::getUsername(), user::getGrouplist(), ws::RELEASE);
+    auto valid_filesystems = config.validFilesystems(username, aclgrouplist, ws::RELEASE);
 
     if (valid_filesystems.size() == 0) {
         spdlog::error("no valid filesystems in configuration, can not release");
@@ -207,9 +210,8 @@ bool release(const Config& config, const po::variables_map& opt, string filesyst
     if (opt.count("filesystem")) {
         searchlist.push_back(opt["filesystem"].as<string>());
     } else {
-        searchlist =
-            config.validFilesystems(user::getUsername(), user::getGrouplist(),
-                                    ws::RELEASE); // FIXME: getUsername or user_option? getGrouplist uses current uid
+        searchlist = config.validFilesystems(username, aclgrouplist,
+                                             ws::RELEASE); // FIXME: getUsername or user_option?
     }
 
     //

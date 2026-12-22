@@ -385,7 +385,9 @@ int main(int argc, char** argv) {
         userpattern = user::getUsername();
     }
 
-    auto grouplist = user::getGrouplist();
+    // groups for ACL evaluation: session groups ∪ NSS memberships of the real caller
+    // (user::getAclGroupList) - see user.cpp for the rationale
+    auto grouplist = user::getAclGroupList(user::getUsername());
     bool listgroups = false; // don't allow notifications for Group Workspaces yet
 
     // Only search in valid Filesystems

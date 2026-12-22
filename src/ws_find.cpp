@@ -180,8 +180,9 @@ int main(int argc, char** argv) {
         userpattern = username;
     }
 
-    // list of groups of this process
-    auto grouplist = user::getGrouplist();
+    // groups for ACL and group-workspace visibility: session groups ∪ NSS memberships of the
+    // real caller (user::getAclGroupList) - see user.cpp for the rationale
+    auto grouplist = user::getAclGroupList(username);
 
     // where to list from?
     vector<string> fslist;

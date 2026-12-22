@@ -162,7 +162,8 @@ int main(int argc, char** argv) {
 
     // get user and groups
     string username = user::getUsername(); // used for rights checks
-    auto grouplist = user::getGrouplist();
+    // groups for ACL evaluation: session groups ∪ NSS memberships of the real caller
+    auto grouplist = user::getAclGroupList(username);
 
     for (auto const& fs : config.validFilesystems(username, grouplist, ws::LIST)) {
         std::vector<string> keeplist, createlist;

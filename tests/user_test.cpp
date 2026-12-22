@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -94,6 +95,51 @@ TEST_CASE("user::getGrouplist", "[user]") {
     // every returned name must be resolvable in the group database
     for (const auto& g : groups) {
         REQUIRE(getgrnam(g.c_str()) != nullptr);
+    }
+    // belt (nanochonk finding 2): POSIX leaves it unspecified whether getgroups() includes the
+    // effective GID, so getGrouplist() must add it itself - a group missing from the list makes
+    // its configuration ACL entry invisible to Config::hasAccess()
+    const struct group* eg = getgrgid(getegid());
+    if (eg != nullptr) {
+        REQUIRE(std::find(groups.begin(), groups.end(), std::string(eg->gr_name)) != groups.end());
+    }
+}
+
+TEST_CASE("user::getAclGroupList", "[user]") {
+    const std::string me = user::getUsername();
+    const std::vector<std::string> session = user::getGrouplist();
+    const std::vector<std::string> acl = user::getAclGroupList(me);
+
+    SECTION("is a superset of the session group list") {
+        for (const auto& g : session)
+            REQUIRE(std::find(acl.begin(), acl.end(), g) != acl.end());
+    }
+
+    SECTION("contains all NSS memberships of the user (incl. primary group)") {
+        for (const auto& g : user::getUserGroupList(me))
+            REQUIRE(std::find(acl.begin(), acl.end(), g) != acl.end());
+        const std::string primary = user::getGroupname(me);
+        REQUIRE_FALSE(primary.empty());
+        REQUIRE(std::find(acl.begin(), acl.end(), primary) != acl.end());
+    }
+
+    SECTION("no duplicates despite the union") {
+        const std::set<std::string> uniq(acl.begin(), acl.end());
+        REQUIRE(uniq.size() == acl.size());
+    }
+
+    SECTION("unknown user degrades to the session list") {
+        // regression test for the nanochonk finding 2 fallback: if NSS does not know the user
+        // (or is down) the check must keep behaving like the old session-only code, not crash
+        // or return an empty list that would hide every group grant.
+        // getAclGroupList() deduplicates (getgroups() can report the same GID repeatedly), so
+        // compare against the deduplicated session list
+        std::vector<std::string> dedup_session;
+        for (const auto& g : session) {
+            if (std::find(dedup_session.begin(), dedup_session.end(), g) == dedup_session.end())
+                dedup_session.push_back(g);
+        }
+        REQUIRE(user::getAclGroupList("this_user_does_not_exist_9f3a") == dedup_session);
     }
 }
 

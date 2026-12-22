@@ -28,6 +28,7 @@
  *
  */
 
+#include <algorithm>
 #include <grp.h>
 #include <pwd.h>
 #include <set>
@@ -141,6 +142,16 @@ std::vector<std::string> getGrouplist() {
 
     delete[] gids;
 
+    // POSIX leaves it unspecified whether getgroups() includes the effective GID (Linux
+    // currently does, the kernel appends it in set_group_info()), and tools in SUID mode can
+    // desync egid from the supplementary list via setegid() without setgroups().  A group
+    // missing from this list makes its configuration ACL entry invisible to Config::hasAccess,
+    // so add the effective group defensively.
+    const struct group* eg = getgrgid(getegid());
+    if (eg != nullptr && std::find(grplist.begin(), grplist.end(), std::string(eg->gr_name)) == grplist.end()) {
+        grplist.push_back(std::string(eg->gr_name));
+    }
+
     if (debugflag && debuglevel > 0)
         spdlog::debug("groups={}", grplist);
 
@@ -207,6 +218,36 @@ std::vector<std::string> getUserGroupList(const std::string& username) {
     groupList.assign(uniqueGroupNames.begin(), uniqueGroupNames.end());
 
     return groupList;
+}
+
+// group list for configuration ACL evaluation:
+// union of the process' session groups and the current NSS memberships of the given (real,
+// calling) user.  Config::hasAccess() only sees the groups it is handed, so a membership that
+// exists in the group database but not in the (stale or reduced) session token - a group added
+// after login, a container or batch-job process with a shrunken credential set, or a getgrgid()
+// failure in getGrouplist() - would make its ACL entry, deny rules included, invisible and the
+// check fail open.  The union closes that: denies apply as soon as NSS knows the membership.
+// Grants from NSS-only groups are safe: the tools create group workspaces with CAP_CHOWN/SUID,
+// and a POSIX ACL entry on a workspace does not require the beneficiary to carry the group in
+// its current token.  If the user is unknown or NSS is down, getUserGroupList() returns empty
+// and behavior degrades to the session list alone (today's behavior).
+// unittest: yes
+std::vector<std::string> getAclGroupList(const std::string& username) {
+    if (traceflag)
+        spdlog::trace("getAclGroupList({})", username);
+
+    // deduplicate: getgroups() may report the same GID repeatedly (seen on containers whose
+    // runtime passes duplicate entries), and getGrouplist()/getUserGroupList() overlap anyway
+    std::vector<std::string> groups;
+    for (const auto& g : getGrouplist()) {
+        if (std::find(groups.begin(), groups.end(), g) == groups.end())
+            groups.push_back(g);
+    }
+    for (const auto& g : getUserGroupList(username)) {
+        if (std::find(groups.begin(), groups.end(), g) == groups.end())
+            groups.push_back(g);
+    }
+    return groups;
 }
 
 } // namespace user
