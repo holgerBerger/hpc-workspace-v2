@@ -1,4 +1,5 @@
-#pragma once
+#ifndef PATH_WORK_STEALING_QUEUE_HPP
+#define PATH_WORK_STEALING_QUEUE_HPP
 
 /*
  *  hpc-workspace-v2
@@ -6,7 +7,6 @@
  *  PathWorkStealingQueue
  *
  *  - helper class for work stealing queue for ws_stat
- *    (qwen3.5:122b)
  *
  *  c++ version of workspace utility
  *  a workspace is a temporary directory created in behalf of a user with a limited lifetime.
@@ -30,60 +30,31 @@
  *
  */
 
-#include <atomic>
-#include <cassert>
-#include <cstdint>
-#include <filesystem>
-#include <optional>
 #include <algorithm>
-#include <thread>
+#include <cstddef>
+#include <deque>
+#include <filesystem>
+#include <mutex>
+#include <optional>
 #include <utility>
 #include <vector>
 
 /**
  * @class PathWorkStealingQueue
- * @brief Lock-free work-stealing queue for any movable type (default: std::filesystem::path)
+ * @brief Thread-safe, dynamically growing work-stealing deque for movable types (default: std::filesystem::path)
  *
- * Uses index-based synchronization with atomics only for counters.
- * Items are stored in a separate non-atomic array with occupied flags.
- *
- * - push() and pop() are owner-only operations
- * - steal() can be called by any worker thread
- * - Fallback blocking wait prevents queue exhaustion
+ * Uses per-queue mutex protection over a std::deque:
+ * - Owner pushes/pops at the back (LIFO for cache locality)
+ * - Thieves steal from the front (FIFO, single or batch)
+ * - Grows dynamically with no fixed-capacity spin-wait, preventing pre-worker or wide-directory deadlocks
  */
 template <typename T = std::filesystem::path> class PathWorkStealingQueue {
-    struct Block {
-        T item;
-        std::atomic<bool> occupied{false};
-    };
-
-    static constexpr size_t DEFAULT_CAPACITY = 1024;
-
-    static constexpr size_t getAlignSize() {
-#ifdef __cpp_lib_hardware_interference_size
-#pragma GCC diagnostic push                            // save the actual diag context
-#if defined(__GNUC__) && !defined(__clang__)
-#pragma GCC diagnostic ignored "-Winterference-size" // disable maybe warnings (GCC-only warning group)
-#endif
-        return std::hardware_destructive_interference_size;
-#pragma GCC diagnostic pop                             // restore the actual diag context
-#else
-        return 64; // Typical cache line size
-#endif
-    }
-
-    alignas(getAlignSize()) std::atomic<std::int64_t> bottom_;
-    alignas(getAlignSize()) std::atomic<std::int64_t> top_;
-    Block* array_;
-    size_t capacity_;
+    mutable std::mutex mtx_;
+    std::deque<T> queue_;
 
   public:
-    explicit PathWorkStealingQueue(size_t capacity = DEFAULT_CAPACITY)
-        : bottom_(0), top_(0), array_(new Block[capacity]), capacity_(capacity) {
-        assert(capacity_ > 0 && (capacity_ & (capacity_ - 1)) == 0 && "Capacity must be a power of two");
-    }
-
-    ~PathWorkStealingQueue() { delete[] array_; }
+    explicit PathWorkStealingQueue(std::size_t /*capacity_hint*/ = 0) {}
+    ~PathWorkStealingQueue() = default;
 
     // Prevent copying and moving
     PathWorkStealingQueue(const PathWorkStealingQueue&) = delete;
@@ -92,157 +63,83 @@ template <typename T = std::filesystem::path> class PathWorkStealingQueue {
     PathWorkStealingQueue& operator=(PathWorkStealingQueue&&) = delete;
 
     /**
-     * @brief Push an item into the queue (owner only)
-     *
-     * If the queue is nearly full, blocks briefly to allow thieves to catch up.
-     *
-     * @param item The item to push (moved into queue)
+     * @brief Push an item onto the back of the queue (owner)
      */
     void push(T&& item) {
-        std::int64_t b = bottom_.load(std::memory_order_relaxed);
-        std::int64_t t = top_.load(std::memory_order_relaxed);
+        std::lock_guard<std::mutex> lock(mtx_);
+        queue_.push_back(std::move(item));
+    }
 
-        // Fallback: if queue is nearly full, yield to let thieves catch up
-        size_t limit = capacity_ - (capacity_ / 10); // 90% threshold
-        while (static_cast<size_t>(b - t) >= limit) {
-            std::this_thread::yield();
-            b = bottom_.load(std::memory_order_relaxed);
-            t = top_.load(std::memory_order_relaxed);
-        }
-
-        array_[static_cast<size_t>(b & (capacity_ - 1))].item = std::move(item);
-
-        // Ensure item is visible before marking as occupied
-        std::atomic_thread_fence(std::memory_order_release);
-
-        bottom_.store(b + 1, std::memory_order_relaxed);
-
-        // Mark as logically occupied (for debugging, not used in algorithm)
-        // array_[b].occupied.store(true, std::memory_order_relaxed);
+    void push(const T& item) {
+        std::lock_guard<std::mutex> lock(mtx_);
+        queue_.push_back(item);
     }
 
     /**
-     * @brief Pop an item from the queue (owner only)
+     * @brief Pop an item from the back of the queue (owner)
      *
      * @return std::optional<T> The popped item, or nullopt if empty
      */
     std::optional<T> pop() {
-        std::int64_t b = bottom_.load(std::memory_order_relaxed) - 1;
-
-        bottom_.store(b, std::memory_order_relaxed);
-
-        std::atomic_thread_fence(std::memory_order_seq_cst);
-
-        std::int64_t t = top_.load(std::memory_order_relaxed);
-
-        if (t > b) {
-            // Queue was empty
-            bottom_.store(b + 1, std::memory_order_relaxed);
+        std::lock_guard<std::mutex> lock(mtx_);
+        if (queue_.empty()) {
             return std::nullopt;
         }
-
-        if (t == b) {
-            // Last item: must win the CAS *before* moving to avoid a data race with steal().
-            // steal() does CAS-then-move. The original move-then-CAS pattern here allowed
-            // steal() to win the CAS after pop already moved the item, causing steal() to
-            // return a moved-from (empty) path that would silently skip entire subtrees.
-            if (!top_.compare_exchange_strong(t, t + 1, std::memory_order_seq_cst, std::memory_order_relaxed)) {
-                // Thief stole the item; steal() will move it safely on its own
-                bottom_.store(b + 1, std::memory_order_relaxed);
-                return std::nullopt;
-            }
-            // We won: steal()'s CAS will now fail, so we have exclusive access to the item
-            bottom_.store(b + 1, std::memory_order_relaxed);
-            return std::move(array_[static_cast<size_t>(b & (capacity_ - 1))].item);
-        }
-
-        // t < b: multiple items — pop from bottom, thieves target top, no overlap possible
-        return std::move(array_[static_cast<size_t>(b & (capacity_ - 1))].item);
+        T item = std::move(queue_.back());
+        queue_.pop_back();
+        return item;
     }
 
     /**
-     * @brief Steal an item from the queue (any thread)
+     * @brief Steal one item from the front of the queue (any thread)
      *
      * @return std::optional<T> The stolen item, or nullopt if empty
      */
     std::optional<T> steal() {
-        std::int64_t t = top_.load(std::memory_order_acquire);
-
-        std::atomic_thread_fence(std::memory_order_seq_cst);
-
-        std::int64_t b = bottom_.load(std::memory_order_acquire);
-
-        if (t < b) {
-            // Try to claim this item
-            if (!top_.compare_exchange_strong(t, t + 1, std::memory_order_seq_cst, std::memory_order_relaxed)) {
-                // Owner popped it first or another thief stole it
-                return std::nullopt;
-            }
-            // Successfully claimed - move and return
-            return std::move(array_[static_cast<size_t>(t & (capacity_ - 1))].item);
+        std::lock_guard<std::mutex> lock(mtx_);
+        if (queue_.empty()) {
+            return std::nullopt;
         }
-
-        return std::nullopt;
+        T item = std::move(queue_.front());
+        queue_.pop_front();
+        return item;
     }
 
     /**
-     * @brief Steal multiple items from the queue (any thread)
+     * @brief Steal multiple items from the front of the queue (any thread)
      *
-     * @param out_items Vector to store stolen items
+     * @param out_items Vector to append stolen items to
      * @param max_steal Maximum number of items to steal (default: 16)
      * @return size_t Number of items actually stolen
      */
-    size_t steal(std::vector<T>& out_items, size_t max_steal = 16) {
-        std::int64_t t = top_.load(std::memory_order_acquire);
-
-        std::atomic_thread_fence(std::memory_order_seq_cst);
-
-        std::int64_t b = bottom_.load(std::memory_order_acquire);
-
-        if (t < b) {
-            std::int64_t available = b - t;
-            std::int64_t n = std::max<std::int64_t>(1, available / 2);
-            if (n > static_cast<std::int64_t>(max_steal)) {
-                n = max_steal;
-            }
-
-            if (!top_.compare_exchange_strong(t, t + n, std::memory_order_seq_cst, std::memory_order_relaxed)) {
-                return 0;
-            }
-
-            for (std::int64_t i = 0; i < n; ++i) {
-                out_items.push_back(std::move(array_[static_cast<size_t>((t + i) & (capacity_ - 1))].item));
-            }
-            return static_cast<size_t>(n);
+    std::size_t steal(std::vector<T>& out_items, std::size_t max_steal = 16) {
+        if (max_steal == 0) {
+            return 0;
         }
-
-        return 0;
+        std::lock_guard<std::mutex> lock(mtx_);
+        if (queue_.empty()) {
+            return 0;
+        }
+        std::size_t n = std::max<std::size_t>(1, queue_.size() / 2);
+        if (n > max_steal) {
+            n = max_steal;
+        }
+        for (std::size_t i = 0; i < n; ++i) {
+            out_items.push_back(std::move(queue_.front()));
+            queue_.pop_front();
+        }
+        return n;
     }
 
-    /**
-     * @brief Check if queue appears empty (approximate)
-     *
-     * May return false positive due to concurrent modifications.
-     */
-    bool empty() const noexcept {
-        std::int64_t b = bottom_.load(std::memory_order_relaxed);
-        std::int64_t t = top_.load(std::memory_order_relaxed);
-        return b <= t;
+    bool empty() const {
+        std::lock_guard<std::mutex> lock(mtx_);
+        return queue_.empty();
     }
 
-    /**
-     * @brief Approximate size of queue (approximate)
-     *
-     * May return stale value due to concurrent modifications.
-     */
-    size_t size() const noexcept {
-        std::int64_t b = bottom_.load(std::memory_order_relaxed);
-        std::int64_t t = top_.load(std::memory_order_relaxed);
-        return b >= t ? static_cast<size_t>(b - t) : 0;
+    std::size_t size() const {
+        std::lock_guard<std::mutex> lock(mtx_);
+        return queue_.size();
     }
-
-    /**
-     * @brief Get capacity of the queue
-     */
-    size_t capacity() const noexcept { return capacity_; }
 };
+
+#endif

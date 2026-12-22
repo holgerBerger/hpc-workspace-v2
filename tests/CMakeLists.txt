@@ -69,3 +69,12 @@ target_link_libraries(db_test
         Catch2::Catch2WithMain
 )
 catch_discover_tests(db_test)
+
+add_executable(PathWorkStealingQueue_test
+    PathWorkStealingQueue_test.cpp
+)
+target_link_libraries(PathWorkStealingQueue_test
+    PRIVATE
+        Catch2::Catch2WithMain
+)
+catch_discover_tests(PathWorkStealingQueue_test)
