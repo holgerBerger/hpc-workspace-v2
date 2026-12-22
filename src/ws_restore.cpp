@@ -371,10 +371,10 @@ void restore(const string name, const string target, const string username, cons
     } else { // don't delete data
 
         // find target workspace
-        validfs = config.validFilesystems(username, grouplist, ws::RESTORE);
         std::unique_ptr<Database> db;
         std::unique_ptr<DBEntry> target_entry;
         string targetpath;
+        string blocked_target_fs;
         for (auto const& fs : fslist) {
             if (debugflag)
                 spdlog::debug("loop over fslist {} in {}", fs, fslist);
@@ -397,6 +397,13 @@ void restore(const string name, const string target, const string username, cons
                                  entry->getUsername());
                     continue;
                 }
+                // enforce restorable policy on the target filesystem as well (not only source):
+                // "If set to no, workspaces cannot be restored to this location anymore."
+                if (!config.getFsConfig(fs).restorable) {
+                    if (blocked_target_fs.empty())
+                        blocked_target_fs = fs;
+                    continue;
+                }
                 target_entry = std::move(entry);
                 targetpath = target_entry->getWSPath();
                 db = std::move(candiate_db);
@@ -407,6 +414,10 @@ void restore(const string name, const string target, const string username, cons
         }
 
         if (targetpath == "") {
+            if (!blocked_target_fs.empty()) {
+                spdlog::error("it is not possible to restore workspaces into filesystem {}.", blocked_target_fs);
+                exit(1);
+            }
             spdlog::error("target does not exist!");
             return;
         }
@@ -421,6 +432,7 @@ void restore(const string name, const string target, const string username, cons
                               config.getFsConfig(source_filesystem).deletedPath + "/" + name;
 
         caps.raise_cap({CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH}, utils::SrcPos(__FILE__, __LINE__, __func__));
+        bool restore_failed = false;
 
         if (config.restorenosub()) {
             // SPECIAL CASE
@@ -446,22 +458,29 @@ void restore(const string name, const string target, const string username, cons
                 if (!src_group.empty()) {
                     target_entry->setGroup(src_group);
                     target_entry->writeEntry();
+                    // writeEntry() lowers CAP_DAC_OVERRIDE; re-raise for source DB removal
+                    caps.raise_cap({CAP_DAC_OVERRIDE}, utils::SrcPos(__FILE__, __LINE__, __func__));
+                    caps.become_db(utils::SrcPos(__FILE__, __LINE__, __func__));
                 }
 
-                // remove DB entry
+                // remove source DB entry (must use source_db, not target db, for cross-fs restore)
                 try {
-                    db->deleteEntry(name, true);
+                    source_db->deleteEntry(name, true);
                     syslog(LOG_INFO, "restore for user <%s> from <%s> to <%s> done, removed DB entry <%s>.",
                            username.c_str(), wssourcename.c_str(), targetpathname.c_str(), name.c_str());
                     spdlog::info("restore successful, database entry removed.");
                 } catch (DatabaseException const& ex) {
                     spdlog::error("error in DB entry removal, {}", ex.what());
+                    syslog(LOG_ERR,
+                           "restore for user <%s> from <%s> to <%s>: data moved but DB entry <%s> removal failed: %s",
+                           username.c_str(), wssourcename.c_str(), targetpathname.c_str(), name.c_str(), ex.what());
+                    restore_failed = true;
                 }
             } else {
                 syslog(LOG_INFO, "restore for user <%s> from <%s> to <%s> failed, kept DB entry <%s>.",
                        username.c_str(), wssourcename.c_str(), targetpathname.c_str(), name.c_str());
                 spdlog::error("moving data failed, database entry kept! {}", ret);
-                ;
+                restore_failed = true;
             }
 
         } else { // restore with subdirectory, the NORMAL CASE
@@ -485,14 +504,18 @@ void restore(const string name, const string target, const string username, cons
             caps.become_db(utils::SrcPos(__FILE__, __LINE__, __func__));
 
             if (ret == 0) {
-                // remove DB entry
+                // remove source DB entry (must use source_db, not target db, for cross-fs restore)
                 try {
-                    db->deleteEntry(name, true);
+                    source_db->deleteEntry(name, true);
                     syslog(LOG_INFO, "restore for user <%s> from <%s> to <%s> done, removed DB entry <%s>.",
                            username.c_str(), wssourcename.c_str(), targetpathname.c_str(), name.c_str());
                     spdlog::info("restore successful, database entry removed.");
                 } catch (DatabaseException const& ex) {
                     spdlog::error("error in DB entry removal, {}", ex.what());
+                    syslog(LOG_ERR,
+                           "restore for user <%s> from <%s> to <%s>: data moved but DB entry <%s> removal failed: %s",
+                           username.c_str(), wssourcename.c_str(), targetpathname.c_str(), name.c_str(), ex.what());
+                    restore_failed = true;
                 }
             } else {
                 syslog(LOG_INFO, "restore for user <%s> from <%s> to <%s> failed, kept DB entry <%s>.",
@@ -503,12 +526,15 @@ void restore(const string name, const string target, const string username, cons
                     spdlog::error("moving data failed, database entry kept! (errno:{} {})", errno, strerror(errno));
                 else
                     spdlog::error("moving data failed, database entry kept! (code: {})", ret);
+                restore_failed = true;
             }
         } // restorenosub
 
         // back to the DB identity (lower_cap anchors at root internally)
         caps.lower_cap({CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH}, config.dbuid(),
                        utils::SrcPos(__FILE__, __LINE__, __func__));
+        if (restore_failed)
+            exit(1);
     }
 }
 

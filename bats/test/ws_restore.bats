@@ -4,6 +4,10 @@ setup() {
     _common_setup
 }
 
+teardown() {
+    rm -rf /tmp/ws_restpolicy /tmp/ws_restpolicy.conf
+}
+
 @test "ws_restore present" {
     which ws_restore
 }
@@ -430,4 +434,96 @@ setup() {
     run ws_restore --config bats/ws.conf -l -u definitely-not-this-user "*nonexistent-$RANDOM*"
     assert_output --partial "choosing a user with -u is only allowed for root and admins"
     assert_success
+}
+
+rest_policy_conf() {
+    local ws1_rest="${1:-true}"
+    local ws2_rest="${2:-true}"
+    conf=/tmp/ws_restpolicy.conf
+    rm -rf /tmp/ws_restpolicy "$conf"
+    mkdir -p /tmp/ws_restpolicy/db1/.removed /tmp/ws_restpolicy/db2/.removed
+    mkdir -p /tmp/ws_restpolicy/sp1/.removed /tmp/ws_restpolicy/sp2/.removed
+    echo rfs1 > /tmp/ws_restpolicy/db1/.ws_db_magic
+    echo rfs2 > /tmp/ws_restpolicy/db2/.ws_db_magic
+    cat > "$conf" <<EOF
+admins: [root]
+adminmail: [root@a.com]
+clustername: bats
+dbgid: $(id -g)
+dbuid: $(id -u)
+duration: 10
+maxextensions: 3
+smtphost: localhost
+mail_from: root@localhost
+default: rfs2
+workspaces:
+  rfs1:
+    database: /tmp/ws_restpolicy/db1
+    deleted: .removed
+    restorable: $ws1_rest
+    keeptime: 7
+    spaces: [/tmp/ws_restpolicy/sp1]
+  rfs2:
+    database: /tmp/ws_restpolicy/db2
+    deleted: .removed
+    restorable: $ws2_rest
+    keeptime: 7
+    spaces: [/tmp/ws_restpolicy/sp2]
+EOF
+}
+
+@test "ws_restore cross-filesystem deletes source DB entry" {
+    rest_policy_conf true true
+    src_dir=$(ws_allocate --config "$conf" -F rfs1 CROSS_SRC 1)
+    echo "cross data" > "$src_dir/payload.txt"
+    ws_release --config "$conf" -F rfs1 CROSS_SRC
+    wsid=$(ws_restore --config "$conf" -F rfs1 -l | grep CROSS_SRC | head -1)
+    assert [ -n "$wsid" ]
+
+    tgt_dir=$(ws_allocate --config "$conf" -F rfs2 CROSS_TGT 1)
+    run ws_restore_notest --config "$conf" "$wsid" CROSS_TGT
+    assert_success
+    assert_file_exists "$tgt_dir/$wsid/payload.txt"
+
+    # source DB entry in db1/.removed must be removed (old code called db->deleteEntry on target db2)
+    assert_file_not_exist "/tmp/ws_restpolicy/db1/.removed/$wsid"
+    run ws_restore --config "$conf" -l
+    refute_output --partial "$wsid"
+}
+
+@test "ws_restore rejects target filesystem with restorable disabled" {
+    rest_policy_conf true false
+    src_dir=$(ws_allocate --config "$conf" -F rfs1 NOREST_SRC 1)
+    echo "keep safe" > "$src_dir/payload.txt"
+    ws_release --config "$conf" -F rfs1 NOREST_SRC
+    wsid=$(ws_restore --config "$conf" -F rfs1 -l | grep NOREST_SRC | head -1)
+    assert [ -n "$wsid" ]
+
+    tgt_dir=$(ws_allocate --config "$conf" -F rfs2 NOREST_TGT 1)
+    run ws_restore_notest --config "$conf" "$wsid" NOREST_TGT
+    assert_failure
+    assert_output --partial "not possible to restore workspaces into filesystem rfs2"
+
+    # source data and DB entry remain intact in rfs1; nothing moved into rfs2
+    assert_file_exists "/tmp/ws_restpolicy/db1/.removed/$wsid"
+    assert_file_exists "/tmp/ws_restpolicy/sp1/.removed/$wsid/payload.txt"
+    assert_file_not_exist "$tgt_dir/$wsid/payload.txt"
+}
+
+@test "ws_restore skips non-restorable target fs when restorable target exists" {
+    rest_policy_conf true false
+    src_dir=$(ws_allocate --config "$conf" -F rfs1 SKIP_SRC 1)
+    echo "migrated" > "$src_dir/payload.txt"
+    ws_release --config "$conf" -F rfs1 SKIP_SRC
+    wsid=$(ws_restore --config "$conf" -F rfs1 -l | grep SKIP_SRC | head -1)
+    assert [ -n "$wsid" ]
+
+    # rfs2 (default, earlier in fslist) has restorable: false; rfs1 has restorable: true
+    ws_allocate --config "$conf" -F rfs2 SAME_TGT 1 >/dev/null
+    tgt1=$(ws_allocate --config "$conf" -F rfs1 SAME_TGT 1)
+
+    run ws_restore_notest --config "$conf" "$wsid" SAME_TGT
+    assert_success
+    assert_file_exists "$tgt1/$wsid/payload.txt"
+    assert_file_not_exist "/tmp/ws_restpolicy/db1/.removed/$wsid"
 }
