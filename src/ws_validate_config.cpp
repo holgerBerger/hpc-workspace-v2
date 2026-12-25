@@ -99,7 +99,7 @@ int main(int argc, char** argv) {
 
     // define options without names
     po::positional_options_description p;
-    p.add("filename", 1);
+    p.add("config", 1);
 
     // parse commandline
     try {
@@ -119,9 +119,11 @@ int main(int argc, char** argv) {
     }
 
     auto configfilestoread = std::vector<cppfs::path>{"/etc/ws.d", "/etc/ws.conf"};
+    std::string configsource = "/etc/ws.d, /etc/ws.conf";
     if (configfile != "") {
         if (user::isRoot() || caps.isUserMode()) {
             configfilestoread = {configfile};
+            configsource = configfile;
         } else {
             spdlog::warn("ignored config file options!");
         }
@@ -129,7 +131,7 @@ int main(int argc, char** argv) {
 
     auto config = Config(configfilestoread);
 
-    spdlog::info("validating config from {}", configfile);
+    spdlog::info("validating config from {}", configsource);
 
     // check if user is in debugusers list, disable debug/trace mode if not
     if (!config.isDebugUser(user::getUsername())) {
@@ -423,5 +425,10 @@ int main(int argc, char** argv) {
         }
         fmt::println("    version: {}", version);
     }
+    if (!config.isValid()) {
+        spdlog::error("config is NOT valid!");
+        return 1;
+    }
     spdlog::info("config is valid!");
+    return 0;
 }

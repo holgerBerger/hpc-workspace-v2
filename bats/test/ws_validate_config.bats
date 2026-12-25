@@ -143,6 +143,8 @@ EOF
 @test "ws_validate_config missing smtphost warning" {
     cat > "$test_config_dir/no_smtp.conf" <<EOF
 clustername: testcluster
+dbuid: 2
+dbgid: 2
 admins:
   - testadmin
 adminmail:
@@ -164,6 +166,8 @@ EOF
 @test "ws_validate_config missing mail_from warning" {
     cat > "$test_config_dir/no_mailfrom.conf" <<EOF
 clustername: testcluster
+dbuid: 2
+dbgid: 2
 smtphost: localhost
 admins:
   - testadmin
@@ -273,6 +277,8 @@ EOF
 
     cat > "$test_config_dir/missing_dirs.conf" <<EOF
 clustername: testcluster
+dbuid: 2
+dbgid: 2
 admins:
   - testadmin
 adminmail:
@@ -299,6 +305,8 @@ EOF
 
     cat > "$test_config_dir/no_magic.conf" <<EOF
 clustername: testcluster
+dbuid: 2
+dbgid: 2
 admins:
   - testadmin
 adminmail:
@@ -326,4 +334,54 @@ EOF
     run ws_validate_config --help
     assert_output --partial "[filename]"
     assert_success
+}
+
+@test "ws_validate_config rejects dbuid 0 and missing dbuid/dbgid" {
+    cat > "$test_config_dir/dbuid_zero.conf" <<EOF
+clustername: testcluster
+dbuid: 0
+dbgid: 2
+admins:
+  - testadmin
+adminmail:
+  - admin@test.com
+default: ws1
+workspaces:
+  ws1:
+    deleted: .removed
+    spaces:
+      - /tmp/ws/ws1
+    database: /tmp/ws/ws1-db
+EOF
+    run ws_validate_config --config "$test_config_dir/dbuid_zero.conf"
+    assert_failure
+    assert_output --partial "No dbuid in config!"
+    refute_output --partial "config is valid!"
+
+    cat > "$test_config_dir/missing_dbgid.conf" <<EOF
+clustername: testcluster
+dbuid: 2
+admins:
+  - testadmin
+adminmail:
+  - admin@test.com
+default: ws1
+workspaces:
+  ws1:
+    deleted: .removed
+    spaces:
+      - /tmp/ws/ws1
+    database: /tmp/ws/ws1-db
+EOF
+    run ws_validate_config --config "$test_config_dir/missing_dbgid.conf"
+    assert_failure
+    assert_output --partial "No dbgid in config!"
+    refute_output --partial "config is valid!"
+}
+
+@test "ws_validate_config accepts positional filename argument" {
+    run ws_validate_config bats/ws.conf
+    assert_success
+    assert_output --partial "validating config from bats/ws.conf"
+    assert_output --partial "config is valid!"
 }
