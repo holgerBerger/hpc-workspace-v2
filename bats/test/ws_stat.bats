@@ -587,3 +587,17 @@ setup() {
     assert_success
     ws_release --config bats/ws.conf -F ws1 MANYFILES
 }
+
+@test "ws_stat handles over 4000 root subdirectories without pre-worker queue deadlock" {
+    ws_allocate --config bats/ws.conf -F ws1 HUGEWIDE
+    WSPATH=$(ws_find --config bats/ws.conf -F ws1 HUGEWIDE)
+    rm -rf "${WSPATH:?}"/*
+
+    # Exceeds 4 * 921 (the old fixed 1024-slot queue 90% limit across 4 threads) before workers start
+    mkdir -p "$WSPATH"/d_{1..4000}
+
+    run timeout 30 ws_stat --config bats/ws.conf -F ws1 --threads 4 HUGEWIDE
+    assert_success
+    assert_output --partial "directories         : 4000"
+    ws_release --config bats/ws.conf -F ws1 HUGEWIDE
+}

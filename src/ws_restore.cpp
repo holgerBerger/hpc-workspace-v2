@@ -197,8 +197,9 @@ bool check_name(const string name, const string real_username) {
 
 void restore(const string name, const string target, const string username, const Config& config,
              const string filesystem, const bool deletedata) {
-    // list of groups of this process
-    auto grouplist = user::getGrouplist();
+    // groups for ACL evaluation: session groups ∪ NSS memberships of the real caller, never
+    // of the (attacker controlled) -u subject - see user.cpp for the rationale
+    auto grouplist = user::getAclGroupList(user::getUsername());
 
     // split the name in username, name and timestamp
     // remove the username prefix to get id_noowner
@@ -240,7 +241,9 @@ void restore(const string name, const string target, const string username, cons
             continue;
         }
 
-        for (auto const& id : db->matchPattern(id_noowner, username, grouplist, true, false)) {
+        // filter_owner: the "<username>-<id_noowner>" glob can also hit entries of a user whose
+        // name starts with "<username>-" (see Database::matchPattern), do not offer those
+        for (auto const& id : db->matchPattern(id_noowner, username, grouplist, true, false, true)) {
             hits.push_back({fs, id});
         }
     }
@@ -281,6 +284,15 @@ void restore(const string name, const string target, const string username, cons
         source_entry = source_db->readEntry(name, true);
     } catch (DatabaseException& e) {
         spdlog::error("workspace does not exist!");
+        return;
+    }
+
+    // check_name() in main() can only compare the ID prefix, which is ambiguous across the dash:
+    // "alice" passes for the entry of "alice-bob". Now that the entry is read, authorize against
+    // its stored owner (legacy entries without a stored owner keep working via the heuristic
+    // fallback in belongsTo()). Only root may restore foreign workspaces.
+    if (!user::isRoot() && !source_entry->belongsTo(username)) {
+        spdlog::error("<{}> belongs to <{}>, not to you, only root can restore it.", name, source_entry->getUsername());
         return;
     }
 
@@ -359,10 +371,10 @@ void restore(const string name, const string target, const string username, cons
     } else { // don't delete data
 
         // find target workspace
-        validfs = config.validFilesystems(username, grouplist, ws::RESTORE);
         std::unique_ptr<Database> db;
         std::unique_ptr<DBEntry> target_entry;
         string targetpath;
+        string blocked_target_fs;
         for (auto const& fs : fslist) {
             if (debugflag)
                 spdlog::debug("loop over fslist {} in {}", fs, fslist);
@@ -377,6 +389,21 @@ void restore(const string name, const string target, const string username, cons
 
             try {
                 std::unique_ptr<DBEntry> entry(candiate_db->readEntry(fmt::format("{}-{}", username, target), false));
+                // the target is addressed by the same ambiguous "<user>-<name>" concatenation as
+                // the source: never restore into another user's workspace (legacy entries without
+                // a stored owner fall back to the heuristic in belongsTo())
+                if (!user::isRoot() && !entry->belongsTo(username)) {
+                    spdlog::warn("target workspace <{}> belongs to <{}>, not to you.", entry->getId(),
+                                 entry->getUsername());
+                    continue;
+                }
+                // enforce restorable policy on the target filesystem as well (not only source):
+                // "If set to no, workspaces cannot be restored to this location anymore."
+                if (!config.getFsConfig(fs).restorable) {
+                    if (blocked_target_fs.empty())
+                        blocked_target_fs = fs;
+                    continue;
+                }
                 target_entry = std::move(entry);
                 targetpath = target_entry->getWSPath();
                 db = std::move(candiate_db);
@@ -387,6 +414,10 @@ void restore(const string name, const string target, const string username, cons
         }
 
         if (targetpath == "") {
+            if (!blocked_target_fs.empty()) {
+                spdlog::error("it is not possible to restore workspaces into filesystem {}.", blocked_target_fs);
+                exit(1);
+            }
             spdlog::error("target does not exist!");
             return;
         }
@@ -401,6 +432,7 @@ void restore(const string name, const string target, const string username, cons
                               config.getFsConfig(source_filesystem).deletedPath + "/" + name;
 
         caps.raise_cap({CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH}, utils::SrcPos(__FILE__, __LINE__, __func__));
+        bool restore_failed = false;
 
         if (config.restorenosub()) {
             // SPECIAL CASE
@@ -425,23 +457,38 @@ void restore(const string name, const string target, const string username, cons
                 string src_group = source_entry->getGroup();
                 if (!src_group.empty()) {
                     target_entry->setGroup(src_group);
-                    target_entry->writeEntry();
+                    try {
+                        target_entry->writeEntry();
+                    } catch (const DatabaseException& ex) {
+                        // The data has already been moved; a failed flag write must not prevent
+                        // the source DB entry from being removed below.
+                        spdlog::error("could not update group flag on target entry: {}", ex.what());
+                        restore_failed = true;
+                    }
+                    // writeEntry() lowers CAP_DAC_OVERRIDE on every path (success or failure);
+                    // re-raise for source DB removal
+                    caps.raise_cap({CAP_DAC_OVERRIDE}, utils::SrcPos(__FILE__, __LINE__, __func__));
+                    caps.become_db(utils::SrcPos(__FILE__, __LINE__, __func__));
                 }
 
-                // remove DB entry
+                // remove source DB entry (must use source_db, not target db, for cross-fs restore)
                 try {
-                    db->deleteEntry(name, true);
+                    source_db->deleteEntry(name, true);
                     syslog(LOG_INFO, "restore for user <%s> from <%s> to <%s> done, removed DB entry <%s>.",
                            username.c_str(), wssourcename.c_str(), targetpathname.c_str(), name.c_str());
                     spdlog::info("restore successful, database entry removed.");
                 } catch (DatabaseException const& ex) {
                     spdlog::error("error in DB entry removal, {}", ex.what());
+                    syslog(LOG_ERR,
+                           "restore for user <%s> from <%s> to <%s>: data moved but DB entry <%s> removal failed: %s",
+                           username.c_str(), wssourcename.c_str(), targetpathname.c_str(), name.c_str(), ex.what());
+                    restore_failed = true;
                 }
             } else {
                 syslog(LOG_INFO, "restore for user <%s> from <%s> to <%s> failed, kept DB entry <%s>.",
                        username.c_str(), wssourcename.c_str(), targetpathname.c_str(), name.c_str());
                 spdlog::error("moving data failed, database entry kept! {}", ret);
-                ;
+                restore_failed = true;
             }
 
         } else { // restore with subdirectory, the NORMAL CASE
@@ -465,14 +512,18 @@ void restore(const string name, const string target, const string username, cons
             caps.become_db(utils::SrcPos(__FILE__, __LINE__, __func__));
 
             if (ret == 0) {
-                // remove DB entry
+                // remove source DB entry (must use source_db, not target db, for cross-fs restore)
                 try {
-                    db->deleteEntry(name, true);
+                    source_db->deleteEntry(name, true);
                     syslog(LOG_INFO, "restore for user <%s> from <%s> to <%s> done, removed DB entry <%s>.",
                            username.c_str(), wssourcename.c_str(), targetpathname.c_str(), name.c_str());
                     spdlog::info("restore successful, database entry removed.");
                 } catch (DatabaseException const& ex) {
                     spdlog::error("error in DB entry removal, {}", ex.what());
+                    syslog(LOG_ERR,
+                           "restore for user <%s> from <%s> to <%s>: data moved but DB entry <%s> removal failed: %s",
+                           username.c_str(), wssourcename.c_str(), targetpathname.c_str(), name.c_str(), ex.what());
+                    restore_failed = true;
                 }
             } else {
                 syslog(LOG_INFO, "restore for user <%s> from <%s> to <%s> failed, kept DB entry <%s>.",
@@ -483,12 +534,15 @@ void restore(const string name, const string target, const string username, cons
                     spdlog::error("moving data failed, database entry kept! (errno:{} {})", errno, strerror(errno));
                 else
                     spdlog::error("moving data failed, database entry kept! (code: {})", ret);
+                restore_failed = true;
             }
         } // restorenosub
 
         // back to the DB identity (lower_cap anchors at root internally)
         caps.lower_cap({CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH}, config.dbuid(),
                        utils::SrcPos(__FILE__, __LINE__, __func__));
+        if (restore_failed)
+            exit(1);
     }
 }
 
@@ -576,8 +630,8 @@ int main(int argc, char** argv) {
     openlog("ws_restore", 0, LOG_USER); // SYSLOG
 
     if (listflag) {
-        // list of groups of this process
-        auto grouplist = user::getGrouplist();
+        // groups for ACL evaluation: session groups ∪ NSS memberships of the real caller
+        auto grouplist = user::getAclGroupList(user::getUsername());
 
         // where to list from?
         // NOTE: ACLs must be evaluated against the calling user, never against the
@@ -620,7 +674,9 @@ int main(int argc, char** argv) {
             }
 
             try {
-                for (auto const& id : db->matchPattern(pattern, userpattern, grouplist, true, false)) {
+                // filter_owner: do not list (and do not leak details of) entries that only look
+                // like the caller's because of the ambiguous "<user>-<pattern>" glob
+                for (auto const& id : db->matchPattern(pattern, userpattern, grouplist, true, false, true)) {
                     fmt::println("{}", id);
                     if (!terse) {
                         auto pos = id.rfind("-") + 1;

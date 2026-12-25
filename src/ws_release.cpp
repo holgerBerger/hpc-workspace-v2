@@ -159,8 +159,9 @@ bool validateFs(const Config& config, const po::variables_map& opt, const std::s
     if (traceflag)
         spdlog::trace("validateFsAndGroup(username={})", username);
 
+    // NSS-union group list of the real caller for ACL evaluation (user::getAclGroupList);
     // auto groupnames=getgroupnames(username); // FIXME:  use getGrouplist ?
-    auto groupnames = user::getGrouplist();
+    auto groupnames = user::getAclGroupList(user::getUsername());
 
     // if the user specifies a filesystem, he must be allowed to use it
     if (opt.count("filesystem")) {
@@ -184,9 +185,11 @@ bool release(const Config& config, const po::variables_map& opt, string filesyst
         spdlog::trace("release({}, {}, {}, {})", filesystem, name, user_option, deletedata);
 
     std::string username = user::getUsername(); // current user
+    // groups for ACL evaluation: session groups ∪ NSS memberships of the real caller
+    const auto aclgrouplist = user::getAclGroupList(username);
 
     // get valid filesystems to bail out if there is none
-    auto valid_filesystems = config.validFilesystems(user::getUsername(), user::getGrouplist(), ws::RELEASE);
+    auto valid_filesystems = config.validFilesystems(username, aclgrouplist, ws::RELEASE);
 
     if (valid_filesystems.size() == 0) {
         spdlog::error("no valid filesystems in configuration, can not release");
@@ -207,9 +210,8 @@ bool release(const Config& config, const po::variables_map& opt, string filesyst
     if (opt.count("filesystem")) {
         searchlist.push_back(opt["filesystem"].as<string>());
     } else {
-        searchlist =
-            config.validFilesystems(user::getUsername(), user::getGrouplist(),
-                                    ws::RELEASE); // FIXME: getUsername or user_option? getGrouplist uses current uid
+        searchlist = config.validFilesystems(username, aclgrouplist,
+                                             ws::RELEASE); // FIXME: getUsername or user_option?
     }
 
     //
@@ -246,7 +248,17 @@ bool release(const Config& config, const po::variables_map& opt, string filesyst
             else
                 dbid = username + "-" + name;
 
-            entrylist.push_back(std::unique_ptr<DBEntry>(candidate_db->readEntry(dbid, false)));
+            std::unique_ptr<DBEntry> entry(candidate_db->readEntry(dbid, false));
+            // The ID is a plain "<user>-<name>" concatenation, ambiguous across the dash: caller
+            // "alice" addresses the entry of user "alice-bob" (workspace "project") by asking for
+            // name "bob-project". Authorize against the stored owner, not the ID (legacy entries
+            // without one keep working via the heuristic fallback in belongsTo()). Root releases
+            // via -u for the named user and is not restricted here.
+            if (!user::isRoot() && !entry->belongsTo(username)) {
+                spdlog::error("<{}> exists, but belongs to <{}>, not to you.", dbid, entry->getUsername());
+                continue;
+            }
+            entrylist.push_back(std::move(entry));
             db = std::move(candidate_db);
             ws_exists = true;
         } catch (DatabaseException& e) {
@@ -277,40 +289,17 @@ bool release(const Config& config, const po::variables_map& opt, string filesyst
             spdlog::info("deleting workspace as --delete-data was given");
             spdlog::info("you have 5 seconds to interrupt with CTRL-C to prevent deletion");
             sleep(5);
-        }
 
-        //
-        // first handle DB entry
-        //
-
-        // set expiration to now so it gets deleted earlier after beeing released
-        //   FIXME: this could be obsoleted later, releasad date assures this already?
-        // dbentry->setExpiration(time(NULL));
-
-        // set released flag so released workspaces can be distinguished from expired ones,
-        // update DB entry and move it
-        try {
-            // timestamp is version information, same as for directory later, can be modified
-            // for collision avoidance!
-            dbentry->release(timestamp_time);
-        } catch (const DatabaseException& e) {
-            spdlog::error(e.what());
-            return false; // on error we bail out, workspace will still exist and db most probably as well
-        }
-        // we exit this as DB user on success
-
-        //
-        // second remove data if requested
-        //
-
-        if (deletedata) {
+            // Delete data FIRST while the active DB entry remains in place: if recursive
+            // deletion fails or is incomplete, the active DB entry stays intact so ws_expirer
+            // never misclassifies surviving data as stray and the caller can retry.
             auto src = dbentry->getWSPath();
 
             caps.raise_cap({CAP_FOWNER}, utils::SrcPos(__FILE__, __LINE__, __func__));
             // get process owner to be allowed to delete files (with his own groups)
             caps.become_caller(utils::SrcPos(__FILE__, __LINE__, __func__));
 
-            // remove the directory
+            // remove the directory contents
             if (debugflag) {
                 spdlog::debug("rmtree_below({})", src);
             }
@@ -323,70 +312,137 @@ bool release(const Config& config, const po::variables_map& opt, string filesyst
 
             // to be allowed to delete the toplevel, we need to be DB user
             caps.become_db(utils::SrcPos(__FILE__, __LINE__, __func__));
-            // delete toplevel, not recursively, as we are not allowed to delete/look inside
-            try {
-                cppfs::remove(src);
-            } catch (const std::exception& e) {
-                spdlog::error("remove {} -> {}", src, e.what());
+
+            // delete toplevel, not recursively, as we are not allowed to delete/look inside;
+            // fails with ENOTEMPTY if rmtree_below left anything behind
+            {
+                std::error_code rm_ec;
+                if (cppfs::symlink_status(src, rm_ec).type() != cppfs::file_type::not_found) {
+                    rm_ec.clear();
+                    cppfs::remove(src, rm_ec);
+                    if (rm_ec) {
+                        spdlog::error("remove {} -> {}", src, rm_ec.message());
+                    }
+                }
             }
+
+            std::error_code st_ec;
+            auto st = cppfs::symlink_status(src, st_ec);
+            bool data_gone =
+                (!st_ec || st_ec == std::errc::no_such_file_or_directory) && st.type() == cppfs::file_type::not_found;
 
             // back to the DB identity (set_identity anchors at root itself)
             caps.lower_cap({CAP_DAC_OVERRIDE}, dbentry->getConfig()->dbuid(),
                            utils::SrcPos(__FILE__, __LINE__, __func__));
 
-            syslog(LOG_INFO, "delete-data for user <%s> from <%s>.", user::getUsername().c_str(), src.c_str());
+            if (!data_gone) {
+                spdlog::error("data of workspace {} could not be completely deleted, database entry kept!", name);
+                syslog(LOG_ERR, "delete-data for user <%s> of <%s> incomplete, database entry <%s> kept.",
+                       user::getUsername().c_str(), src.c_str(), dbentry->getId().c_str());
+                return false;
+            }
 
-            // remove DB entry
-            dbentry->remove();
+            // remove active DB entry only after data removal is confirmed
+            try {
+                dbentry->remove();
+            } catch (const std::exception& e) {
+                spdlog::error("data deleted, but could not remove DB entry: {}", e.what());
+                syslog(LOG_ERR, "delete-data for user <%s> of <%s>: data gone but DB entry <%s> removal failed: %s",
+                       user::getUsername().c_str(), src.c_str(), dbentry->getId().c_str(), e.what());
+                return false;
+            }
+
+            syslog(LOG_INFO, "delete-data for user <%s> from <%s>.", user::getUsername().c_str(), src.c_str());
 
             spdlog::info("workspace {} and data deleted, can not be restored.", name);
 
         } else { // no delete-data, just release workspace
 
-            //
-            // third handle workspace directory
-            //
-
-            // use timestamp_time which can be modified by db->release to avoid collisions
-            // new name is still identical to DB, but does not collide
-            string timestamp = fmt::format("{}", timestamp_time);
-
-            auto wsconfig = dbentry->getConfig()->getFsConfig(dbentry->getFilesystem());
-            cppfs::path target = cppfs::path(dbentry->getWSPath()).parent_path() / cppfs::path(wsconfig.deletedPath) /
-                                 cppfs::path(fmt::format("{}-{}", dbentry->getId(), timestamp));
-
+            auto wspath = dbentry->getWSPath();
             caps.raise_cap({CAP_DAC_OVERRIDE}, utils::SrcPos(__FILE__, __LINE__, __func__));
-
-            try {
-                if (debugflag)
-                    spdlog::debug("rename({}, {})", dbentry->getWSPath(), target.string());
-                cppfs::rename(dbentry->getWSPath(), target);
-            } catch (const std::filesystem::filesystem_error& e) {
-                if (e.code() == std::errc::cross_device_link) {
-                    spdlog::info("cross device rename, falling back to 'mv'");
-                    int ret = utils::mv(dbentry->getWSPath().c_str(), target.c_str());
-                    caps.lower_cap({CAP_DAC_OVERRIDE}, dbentry->getConfig()->dbuid(),
-                                   utils::SrcPos(__FILE__, __LINE__, __func__));
-                    if (ret != 0) {
-                        // reason already logged by utils::mv
-                        spdlog::error("workspace directory could not be moved to deleted path via 'mv', code {}", ret);
-                        return false;
-                    }
-                } else {
-                    caps.lower_cap({CAP_DAC_OVERRIDE}, dbentry->getConfig()->dbuid(),
-                                   utils::SrcPos(__FILE__, __LINE__, __func__));
-                    if (debugflag)
-                        spdlog::error("{}", e.what());
-                    spdlog::error("workspace directory could not be moved to deleted path!");
-                    return false;
-                }
-            }
-
+            std::error_code st_ec;
+            auto st = cppfs::symlink_status(wspath, st_ec);
             caps.lower_cap({CAP_DAC_OVERRIDE}, dbentry->getConfig()->dbuid(),
                            utils::SrcPos(__FILE__, __LINE__, __func__));
+            if (st_ec && st.type() != cppfs::file_type::not_found) {
+                spdlog::error("cannot stat workspace directory {}: {}", wspath, st_ec.message());
+                return false;
+            }
+            bool ws_present = (st.type() != cppfs::file_type::not_found);
+            if (!ws_present) {
+                spdlog::warn("workspace directory {} not found, releasing DB entry only", wspath);
+            }
 
-            syslog(LOG_INFO, "release for user <%s> from <%s> to <%s> done.", user::getUsername().c_str(),
-                   dbentry->getWSPath().c_str(), target.c_str());
+            //
+            // first handle DB entry: set released flag and move DB entry to deleted area
+            //
+            try {
+                // timestamp is version information, same as for directory later, can be modified
+                // for collision avoidance!
+                dbentry->release(timestamp_time);
+            } catch (const DatabaseException& e) {
+                spdlog::error(e.what());
+                return false; // on error we bail out, workspace and db remain active
+            }
+            // we exit this as DB user on success
+
+            //
+            // second handle workspace directory; roll back DB move on failure so the live
+            // directory is never stranded without an active DB entry (would become a stray!)
+            //
+            if (ws_present) {
+                // use timestamp_time which can be modified by db->release to avoid collisions
+                // new name is still identical to DB, but does not collide
+                string timestamp = fmt::format("{}", timestamp_time);
+
+                auto wsconfig = dbentry->getConfig()->getFsConfig(dbentry->getFilesystem());
+                cppfs::path target = cppfs::path(wspath).parent_path() / cppfs::path(wsconfig.deletedPath) /
+                                     cppfs::path(fmt::format("{}-{}", dbentry->getId(), timestamp));
+
+                caps.raise_cap({CAP_DAC_OVERRIDE}, utils::SrcPos(__FILE__, __LINE__, __func__));
+
+                bool move_ok = true;
+                try {
+                    if (debugflag)
+                        spdlog::debug("rename({}, {})", wspath, target.string());
+                    cppfs::rename(wspath, target);
+                } catch (const std::filesystem::filesystem_error& e) {
+                    if (e.code() == std::errc::cross_device_link) {
+                        spdlog::info("cross device rename, falling back to 'mv'");
+                        int ret = utils::mv(wspath.c_str(), target.c_str());
+                        if (ret != 0) {
+                            // reason already logged by utils::mv
+                            spdlog::error("workspace directory could not be moved to deleted path via 'mv', code {}",
+                                          ret);
+                            move_ok = false;
+                        }
+                    } else {
+                        if (debugflag)
+                            spdlog::error("{}", e.what());
+                        spdlog::error("workspace directory could not be moved to deleted path!");
+                        move_ok = false;
+                    }
+                }
+
+                caps.lower_cap({CAP_DAC_OVERRIDE}, dbentry->getConfig()->dbuid(),
+                               utils::SrcPos(__FILE__, __LINE__, __func__));
+
+                if (!move_ok) {
+                    try {
+                        dbentry->unrelease();
+                        spdlog::info("rolled back DB release for {}", name);
+                    } catch (const std::exception& rb_e) {
+                        spdlog::error("{}", rb_e.what());
+                    }
+                    return false;
+                }
+
+                syslog(LOG_INFO, "release for user <%s> from <%s> to <%s> done.", user::getUsername().c_str(),
+                       wspath.c_str(), target.c_str());
+            } else {
+                syslog(LOG_INFO, "release for user <%s> of <%s> (directory missing, DB entry released).",
+                       user::getUsername().c_str(), wspath.c_str());
+            }
 
             spdlog::info("workspace {} released.", name);
         }

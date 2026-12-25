@@ -342,3 +342,38 @@ EOF
     rm -f ~/.ws_user.conf
     [ -f ~/.ws_user.conf_testbackup ] && mv -f ~/.ws_user.conf_testbackup ~/.ws_user.conf
 }
+
+@test "ws_send_ical rejects extreme expiration timestamps without UB or sending mail" {
+    local ws1_entry="/tmp/ws/ws1-db/${USER}-EXTREME_MIN"
+    local ws2_entry="/tmp/ws/ws1-db/${USER}-EXTREME_FUTURE"
+    cat > "$ws1_entry" <<EOF
+workspace: /tmp/ws/ws1/${USER}-EXTREME_MIN
+user: ${USER}
+creation: 1700000000
+expiration: -9223372036854775808
+extensions: 3
+reminder: 0
+mailaddress: ""
+comment: ""
+EOF
+    cat > "$ws2_entry" <<EOF
+workspace: /tmp/ws/ws1/${USER}-EXTREME_FUTURE
+user: ${USER}
+creation: 1700000000
+expiration: 300000000000
+extensions: 3
+reminder: 0
+mailaddress: ""
+comment: ""
+EOF
+
+    run ws_send_ical --config bats/ws.conf -F ws1 -m "${USER}@localhost" EXTREME_MIN
+    assert_failure
+    assert_output --partial "underflows ICS start time"
+
+    run ws_send_ical --config bats/ws.conf -F ws1 -m "${USER}@localhost" EXTREME_FUTURE
+    assert_failure
+    assert_output --partial "outside valid ICS date range"
+
+    rm -f "$ws1_entry" "$ws2_entry"
+}

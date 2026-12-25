@@ -213,7 +213,12 @@ void worker_thread(size_t worker_id, std::vector<StatResult>& local_results,
                         try {
                             cppfs::path p = entry.path();
                             work_counter.fetch_add(1, std::memory_order_acq_rel);
-                            worker_queues[worker_id].push(std::move(p));
+                            try {
+                                worker_queues[worker_id].push(std::move(p));
+                            } catch (...) {
+                                work_counter.fetch_sub(1, std::memory_order_acq_rel);
+                                throw;
+                            }
                         } catch (const std::exception& e) {
                             spdlog::warn("Cannot process subdirectory in {}: {}", work->string(), e.what());
                         }
@@ -257,6 +262,9 @@ StatResult stat_workspace(const std::string& wspath, unsigned int override_worke
     }
 
     size_t worker_count = (override_workers > 0) ? override_workers : thread_count;
+    if (worker_count == 0) {
+        worker_count = 1;
+    }
     if (debugflag) {
         spdlog::debug("Using {} workers for directory traversal (thread_count={})", worker_count, thread_count);
     }
@@ -458,8 +466,9 @@ int main(int argc, char** argv) {
         userpattern = username;
     }
 
-    // list of groups of this process
-    auto grouplist = user::getGrouplist();
+    // groups for ACL and group-workspace visibility: session groups ∪ NSS memberships of the
+    // real caller (user::getAclGroupList) - see user.cpp for the rationale
+    auto grouplist = user::getAclGroupList(username);
 
     // if not pattern, show all entries
     if (pattern == "")
@@ -495,7 +504,9 @@ int main(int argc, char** argv) {
 
         // Process database entries serially to avoid nested parallelism issues
         std::mutex mtx;
-        auto matches = db->matchPattern(pattern, userpattern, grouplist, false, listgroups);
+        // filter_owner: do not include (or disclose) entries of a user whose name merely starts
+        // with the caller's ("alice" vs "alice-bob") in this user's statistics
+        auto matches = db->matchPattern(pattern, userpattern, grouplist, false, listgroups, true);
         for (size_t i = 0; i < matches.size(); i++) {
             try {
                 auto entry = db->readEntry(matches[i], false);

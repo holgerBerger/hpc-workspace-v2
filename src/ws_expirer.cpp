@@ -632,8 +632,11 @@ static clean_stray_result_t clean_stray_directories(const Config& config, const 
 
 // expire workspace DB entries and moves the workspace to deleted directory
 // deletes expired workspace in second phase
-static expire_result_t expire_workspaces(const Config& config, const string fs, const bool dryrun,
-                                         morbid_db_files_t& morbid_db_files) {
+// if single_space is not empty, only workspaces stored directly in that space are expired
+// or deleted; entries of the other spaces of the same filesystem are left untouched
+// (secreview #4: the -s option must restrict all phases of the run, not only stray cleanup)
+static expire_result_t expire_workspaces(const Config& config, const string fs, const std::string& single_space,
+                                         const bool dryrun, morbid_db_files_t& morbid_db_files) {
 
     expire_result_t result = {0, 0, 0, 0, 0, 0, 0};
 
@@ -678,7 +681,6 @@ static expire_result_t expire_workspaces(const Config& config, const string fs, 
 
     // search expired active workspaces in DB
     for (auto const& id : db->matchPattern("*", "*", {}, false, false)) {
-        result.active_seen++;
         std::unique_ptr<DBEntry> dbentry;
         // error logic first, we skip all loop body in case of bad entry
         try {
@@ -695,7 +697,13 @@ static expire_result_t expire_workspaces(const Config& config, const string fs, 
             continue;
         }
 
+        // -s: the stored "workspace" field is the live path <space>/<id>, so its parent
+        // directory identifies the space; skip entries of all other spaces (secreview #4)
+        if (!single_space.empty() && cppfs::path(dbentry->getWSPath()).parent_path() != cppfs::path(single_space))
+            continue;
+
         // entry is good
+        result.active_seen++;
 
         auto expiration = dbentry->getExpiration();
 
@@ -707,9 +715,21 @@ static expire_result_t expire_workspaces(const Config& config, const string fs, 
 
         // do we have to expire?
         if (time((long*)0L) > expiration) {
-            result.active_expired++;
             if (!dryrun) {
                 spdlog::info("  expiring {} (expired {})", id, utils::ctime(&expiration));
+                auto wspath = dbentry->getWSPath();
+                std::error_code st_ec;
+                auto st = cppfs::symlink_status(wspath, st_ec);
+                if (st_ec && st.type() != cppfs::file_type::not_found) {
+                    spdlog::error("   cannot stat workspace {}: {}, skipping expiration", wspath, st_ec.message());
+                    morbid_db_files.add(std::pair(id, fmt::format("cannot stat workspace, filesystem: {}", fs)));
+                    continue;
+                }
+                bool ws_present = (st.type() != cppfs::file_type::not_found);
+                if (!ws_present) {
+                    spdlog::warn("   workspace directory {} not found, expiring DB entry {} only", wspath, id);
+                }
+
                 // db entry first; expire() returns the timestamp it actually used, which can be
                 // higher than "now" if the deleted name was taken, and the workspace must move
                 // under the same one. On failure the entry stays live and the next run retries.
@@ -718,21 +738,37 @@ static expire_result_t expire_workspaces(const Config& config, const string fs, 
                     timestamp = dbentry->expire(to_string(time((long*)0L)));
                 } catch (const std::exception& e) {
                     spdlog::error("   expiring {} failed: {}", id, e.what());
+                    morbid_db_files.add(std::pair(id, fmt::format("expiring DB entry failed, filesystem: {}", fs)));
                     continue;
                 }
 
-                // workspace second
-                auto wspath = dbentry->getWSPath();
-                try {
-                    auto tgt = cppfs::path(wspath).remove_filename() / config.deletedPath(fs) /
-                               (cppfs::path(wspath).filename().string() + "-" + timestamp);
-                    if (debugflag) {
-                        spdlog::debug("  mv ", wspath, " -> ", tgt.string());
+                // workspace second; roll back the DB move if the directory move fails so a live
+                // directory is never left without an active DB entry (would become a stray!)
+                if (ws_present) {
+                    try {
+                        auto tgt = cppfs::path(wspath).remove_filename() / config.deletedPath(fs) /
+                                   (cppfs::path(wspath).filename().string() + "-" + timestamp);
+                        if (debugflag) {
+                            spdlog::debug("  mv {} -> {}", wspath, tgt.string());
+                        }
+                        robust_rename(wspath, tgt);
+                    } catch (const cppfs::filesystem_error& e) {
+                        spdlog::error("   failed to move workspace: {} ({}), rolling back DB expiration", wspath,
+                                      e.what());
+                        try {
+                            dbentry->unexpire();
+                        } catch (const std::exception& rb_e) {
+                            spdlog::error("   {}", rb_e.what());
+                            morbid_db_files.add(std::pair(
+                                id, fmt::format("rollback failed after workspace move error, filesystem: {}", fs)));
+                            continue;
+                        }
+                        morbid_db_files.add(
+                            std::pair(id, fmt::format("failed to move workspace, rolled back, filesystem: {}", fs)));
+                        continue;
                     }
-                    robust_rename(wspath, tgt);
-                } catch (cppfs::filesystem_error& e) {
-                    spdlog::error("   failed to move workspace: {} ({})", wspath, e.what());
                 }
+                result.active_expired++;
 
                 // send expiration mail, is opt-in from admin side per filesystem, and can be overridden by user
                 std::string user_conf;
@@ -787,6 +823,7 @@ static expire_result_t expire_workspaces(const Config& config, const string fs, 
                     }
                 }
             } else {
+                result.active_expired++;
                 spdlog::info("  would expire {} (expired {})", id, utils::ctime(&expiration));
             }
         } else {
@@ -830,7 +867,6 @@ static expire_result_t expire_workspaces(const Config& config, const string fs, 
 
     // search in DB for expired/released workspaces for those over keeptime to delete them
     for (auto const& id : db->matchPattern("*", "*", {}, true, false)) {
-        result.inactive_seen++;
         std::unique_ptr<DBEntry> dbentry;
         try {
             dbentry = std::unique_ptr<DBEntry>(db->readEntry(id, true));
@@ -845,6 +881,13 @@ static expire_result_t expire_workspaces(const Config& config, const string fs, 
             morbid_db_files.add(std::pair(id, fmt::format("database exeption, filesystem: {}", fs)));
             continue;
         }
+
+        // -s: released or expired entries keep the live workspace path in the DB, so the
+        // parent directory still identifies the space the workspace lived in (secreview #4)
+        if (!single_space.empty() && cppfs::path(dbentry->getWSPath()).parent_path() != cppfs::path(single_space))
+            continue;
+
+        result.inactive_seen++;
 
         long releasetime;
         // we take the bigger one here, expired is 0 initialized and should remain 0 till expirer touches it
@@ -905,13 +948,20 @@ static expire_result_t expire_workspaces(const Config& config, const string fs, 
         }
 
         if (should_delete) {
-            result.inactive_deleted++;
             spdlog::info("   {}delete DB entry {}, was {} {}", cleanermode ? "" : "would ", id, reason,
                          utils::ctime(&releasetime));
 
             if (cleanermode) {
-                db->deleteEntry(id, true);
+                try {
+                    db->deleteEntry(id, true);
+                } catch (const DatabaseException& e) {
+                    spdlog::error("   failed to delete DB entry {}: {}, skipping directory deletion", id, e.what());
+                    morbid_db_files.add(std::pair(id, fmt::format("failed to delete DB entry, filesystem: {}", fs)));
+                    continue;
+                }
             }
+
+            result.inactive_deleted++;
 
             auto wspath = cppfs::path(dbentry->getWSPath()).remove_filename() / config.getFsConfig(fs).deletedPath / id;
             spdlog::info("    {}delete directory: {}", cleanermode ? "" : "would ", wspath.string());
@@ -930,6 +980,15 @@ static expire_result_t expire_workspaces(const Config& config, const string fs, 
                     double secs = chrono::duration<double>(elapsed).count();
                     spdlog::info("      removed {} files in {} ms ({:.1f} files/sec)", deleted, duration,
                                  secs > 0.0 ? double(deleted) / secs : 0.0);
+
+                    std::error_code st_ec;
+                    auto st = cppfs::symlink_status(wspath, st_ec);
+                    if (st.type() != cppfs::file_type::not_found) {
+                        spdlog::warn(
+                            "   directory {} was not completely removed (e.g. deldirtimeout reached or error), "
+                            "remaining entries will be cleaned in a future stray-removed pass",
+                            wspath.string());
+                    }
                 } catch (cppfs::filesystem_error& e) {
                     spdlog::error("  failed to remove: {} ({})", wspath.string(), e.what());
                 }
@@ -983,7 +1042,7 @@ int main(int argc, char** argv) {
         ("help,h", "produce help message")
         ("version,V", "show version")
         ("filesystems,F", po::value<string>(&filesystem), "filesystems/workspaces to delete from, comma separated")
-        ("space,s", po::value<string>(&single_space), "path of a single space that should be deleted")
+        ("space,s", po::value<string>(&single_space), "process only this workspace space (path as configured)")
         ("cleaner,c", "no dry-run mode")
         ("summary-mail,M", "send summary mail to admin after run")
         ("config", po::value<string>(&configfile), "path to configfile");
@@ -1083,6 +1142,23 @@ int main(int argc, char** argv) {
         spdlog::debug("fslist: {}", fslist);
     }
 
+    // -s: an unknown space is a usage error: reject it before any mutation and process
+    // only the filesystem(s) that actually contain the space (secreview #4)
+    if (!single_space.empty()) {
+        std::vector<std::string> spacefslist;
+        for (const auto& fs : fslist) {
+            if (canFind(config.getFsConfig(fs).spaces, single_space)) {
+                spacefslist.push_back(fs);
+            }
+        }
+        if (spacefslist.empty()) {
+            spdlog::error("space {} is not a configured space of any processed filesystem, aborting", single_space);
+            exit(1); // usage error, like commandline parse failures
+        }
+        fslist = spacefslist;
+        spdlog::info("restricting run to filesystem(s) {} containing space {}", fslist, single_space);
+    }
+
     spdlog::info("==== WS_EXPIRER {}RUN START {} =====", dryrun ? "DRY" : "", utils::ctime(std::time(nullptr)));
 
     if (cleanermode) {
@@ -1115,7 +1191,7 @@ int main(int argc, char** argv) {
     expire_result_t total_expire = {0, 0, 0, 0, 0, 0, 0};
     expire_result_t fs_expire;
     for (auto const& fs : fslist) {
-        fs_expire = expire_workspaces(config, fs, dryrun, morbid_db_files);
+        fs_expire = expire_workspaces(config, fs, single_space, dryrun, morbid_db_files);
         expire_stats.emplace_back(fs, fs_expire);
         total_expire += fs_expire;
     }

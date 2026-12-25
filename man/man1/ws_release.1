@@ -76,7 +76,9 @@ for root only: release a workspace of the specified user, with the ID as seen in
 delete all data in the workspace immediately. The workspace
 .B cannot be recovered
 after this. There is a 5-second grace period during which the operation can be
-interrupted with CTRL-C. Use with care.
+interrupted with CTRL-C. If deleting the workspace directory fails or is incomplete,
+the database entry is kept and the command exits non-zero so the operation can be retried.
+Use with care.
 .TP
 \-\-config CONFIGFILE
 path to configfile, for root only or for unprivileged installations.

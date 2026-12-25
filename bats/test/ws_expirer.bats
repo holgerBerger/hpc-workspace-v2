@@ -3,6 +3,11 @@ setup() {
     _common_setup
 }
 
+teardown() {
+    chmod -R u+rwx /tmp/ws_expatomic 2>/dev/null || true
+    rm -rf /tmp/ws_expspace /tmp/ws_expspace.conf /tmp/ws_expatomic /tmp/ws_expatomic.conf
+}
+
 @test "ws_expirer present" {
     which ws_expirer
 }
@@ -81,7 +86,10 @@ setup() {
 
 @test "ws_expirer with space" {
     run ws_expirer --config bats/ws.conf -s /tmp/ws/ws2/1
-    assert_output --partial "given space not in filesystem ws1"
+    # secreview #4: a filesystem that does not contain the space is no longer processed
+    # at all (it used to be skipped for strays only, while its DB was expired anyway)
+    assert_output --partial "restricting run to filesystem(s)"
+    refute_output --partial "STRAY DIRECTORY REMOVAL for filesystem: ws1"
     assert_output --partial "only cleaning in space /tmp/ws/ws2/1"
 }
 
@@ -556,4 +564,227 @@ setup() {
     [ "${wsfiles[0]##*-}" = "${files[3]##*-}" ]
     rm -f /tmp/ws/ws1-db/.removed/${id}-*
     rm -rf /tmp/ws/ws1/.removed/${id}-*
+}
+
+# ---------------------------------------------------------------------------
+# nanochonk finding #4: -s must restrict ALL phases (stray cleanup, DB
+# expiration, deletion of expired entries), not only the stray scan, and an
+# unknown space must be rejected before any mutation.
+#
+# The fixture has one filesystem "expfs" with two spaces (sp1, sp2) plus a
+# second filesystem "otherfs", so filtering has to happen within a filesystem
+# as well as across the filesystem list.
+# ---------------------------------------------------------------------------
+
+exp_conf() {
+    local keeptime="${1:-7}"
+    conf=/tmp/ws_expspace.conf
+    rm -rf /tmp/ws_expspace "$conf"
+    mkdir -p /tmp/ws_expspace/db/.removed /tmp/ws_expspace/db2/.removed
+    mkdir -p /tmp/ws_expspace/sp1/.removed /tmp/ws_expspace/sp2/.removed /tmp/ws_expspace/other/.removed
+    echo expfs > /tmp/ws_expspace/db/.ws_db_magic
+    echo otherfs > /tmp/ws_expspace/db2/.ws_db_magic
+    cat > "$conf" <<EOF
+admins: [root]
+adminmail: [root@a.com]
+clustername: bats
+dbgid: $(id -g)
+dbuid: $(id -u)
+duration: 10
+maxextensions: 3
+smtphost: localhost
+mail_from: root@localhost
+default: expfs
+expirerlogpath: /tmp/ws_expirer.log
+deldirtimeout: 1
+workspaces:
+  expfs:
+    database: /tmp/ws_expspace/db
+    deleted: .removed
+    keeptime: $keeptime
+    spaceselection: uid
+    spaces: [/tmp/ws_expspace/sp1, /tmp/ws_expspace/sp2]
+  otherfs:
+    database: /tmp/ws_expspace/db2
+    deleted: .removed
+    keeptime: $keeptime
+    spaces: [/tmp/ws_expspace/other]
+EOF
+}
+
+# allocate "$1" and move directory and DB workspace field into the requested
+# space "$2" (sp1|sp2) if it did not land there (space selection is random)
+exp_alloc() {
+    ws_allocate --config "$conf" "$1" 1 > /dev/null
+    local want="/tmp/ws_expspace/$2/${USER}-$1"
+    if [ ! -d "$want" ]; then
+        local dir
+        dir=$(find /tmp/ws_expspace/sp1 /tmp/ws_expspace/sp2 -maxdepth 1 -name "${USER}-$1")
+        mv "$dir" "$want"
+        sed -i "s|workspace: .*$|workspace: $want|" "/tmp/ws_expspace/db/${USER}-$1"
+    fi
+}
+
+exp_expire() {
+    ws_editdb --config "$conf" --not-kidding --add-time -5 "$1" > /dev/null
+}
+
+
+@test "ws_expirer -s restricts DB expiration to the given space" {
+    exp_conf 7
+    exp_alloc EXPS_A sp1
+    exp_alloc EXPS_B sp2
+    exp_expire EXPS_A
+    exp_expire EXPS_B
+
+    run ws_expirer --config "$conf" -s /tmp/ws_expspace/sp1 -c
+    assert_success
+    # only the workspace in the selected space is expired...
+    assert_output --regexp 'expiring .*-EXPS_A'
+    refute_output --regexp 'expiring .*-EXPS_B'
+    # ...and the other space's directory and live DB entry stay untouched
+    assert_dir_exists "/tmp/ws_expspace/sp2/${USER}-EXPS_B"
+    assert_file_exists "/tmp/ws_expspace/db/${USER}-EXPS_B"
+}
+
+@test "ws_expirer -s restricts deletion of expired workspaces to the given space" {
+    exp_conf 0
+    exp_alloc EXPS_D1 sp1
+    exp_alloc EXPS_D2 sp2
+    exp_expire EXPS_D1
+    exp_expire EXPS_D2
+
+    # first run: only the workspace in the selected space is expired
+    run ws_expirer --config "$conf" -s /tmp/ws_expspace/sp1 -c
+    assert_success
+    assert_output --regexp 'expiring .*EXPS_D1'
+    refute_output --partial 'EXPS_D2'
+
+    # even with keeptime 0 the deletion happens only in a later run (the
+    # expired timestamp is set to now during expiration), so backdate it
+    sed -i "s/^expired: .*/expired: 1000000000/" "/tmp/ws_expspace/db/.removed/${USER}-EXPS_D1-"*
+
+    # second run: the selected space's entry is deleted, the other is untouched
+    run ws_expirer --config "$conf" -s /tmp/ws_expspace/sp1 -c
+    assert_success
+    assert_output --regexp 'delete DB entry.*EXPS_D1'
+    refute_output --partial 'EXPS_D2'
+    run ls /tmp/ws_expspace/db/.removed/
+    refute_output --partial 'EXPS_D1'
+    run ls /tmp/ws_expspace/sp1/.removed/
+    refute_output --partial 'EXPS_D1'
+    assert_dir_exists "/tmp/ws_expspace/sp2/${USER}-EXPS_D2"
+    assert_file_exists "/tmp/ws_expspace/db/${USER}-EXPS_D2"
+}
+
+@test "ws_expirer -s rejects an unknown space before making changes" {
+    exp_conf 7
+    exp_alloc EXPS_KEEP sp1
+    exp_expire EXPS_KEEP
+
+    run ws_expirer --config "$conf" -s /tmp/ws_expspace/nosuch -c
+    assert_failure
+    assert_output --partial "is not a configured space of any processed filesystem"
+    # the run must abort before any phase or mutation
+    refute_output --partial "RUN START"
+    assert_dir_exists "/tmp/ws_expspace/sp1/${USER}-EXPS_KEEP"
+}
+
+@test "ws_expirer -s rejects a space that is not in the -F selected filesystem" {
+    exp_conf 7
+    exp_alloc EXPS_O2 sp1
+
+    run ws_expirer --config "$conf" -F otherfs -s /tmp/ws_expspace/sp1 -c
+    assert_failure
+    assert_output --partial "is not a configured space of any processed filesystem"
+    refute_output --partial "RUN START"
+}
+
+@test "ws_expirer -s with -F processes only the filesystem containing the space" {
+    exp_conf 7
+    exp_alloc EXPS_S sp1
+    ws_allocate --config "$conf" -F otherfs EXPS_O 1 > /dev/null
+    exp_expire EXPS_S
+    ws_editdb --config "$conf" --not-kidding --add-time -5 EXPS_O > /dev/null
+
+    run ws_expirer --config "$conf" -F otherfs,expfs -s /tmp/ws_expspace/sp1 -c
+    assert_success
+    # expfs (has the space) is processed, otherfs (does not) is skipped entirely
+    assert_output --regexp 'expiring .*-EXPS_S'
+    refute_output --regexp 'expiring .*-EXPS_O'
+    assert_dir_exists "/tmp/ws_expspace/other/${USER}-EXPS_O"
+}
+
+exp_atomic_conf() {
+    local keeptime="${1:-7}"
+    conf=/tmp/ws_expatomic.conf
+    rm -rf /tmp/ws_expatomic "$conf"
+    mkdir -p /tmp/ws_expatomic/db/.removed /tmp/ws_expatomic/sp/.removed
+    echo expat > /tmp/ws_expatomic/db/.ws_db_magic
+    cat > "$conf" <<EOF
+admins: [root]
+adminmail: [root@a.com]
+clustername: bats
+dbgid: $(id -g)
+dbuid: $(id -u)
+duration: 10
+maxextensions: 3
+smtphost: localhost
+mail_from: root@localhost
+default: expat
+expirerlogpath: /tmp/ws_expirer.log
+deldirtimeout: 1
+workspaces:
+  expat:
+    database: /tmp/ws_expatomic/db
+    deleted: .removed
+    keeptime: $keeptime
+    spaces: [/tmp/ws_expatomic/sp]
+EOF
+}
+
+@test "ws_expirer rolls back DB expiration when workspace directory move fails" {
+    exp_atomic_conf 7
+    wsdir=$(ws_allocate --config "$conf" EXP_MVFAIL 1)
+    touch -m -d "2000-01-01" "$wsdir"
+    ws_editdb --config "$conf" --not-kidding --add-time -5 EXP_MVFAIL > /dev/null
+    chmod 0500 /tmp/ws_expatomic/sp/.removed
+
+    run ws_expirer --config "$conf" -c
+    assert_success
+    assert_output --partial "rolling back DB expiration"
+
+    # live DB entry and workspace directory are preserved; no split-brain entry in .removed
+    # (.write-tmp/ is the DB layer's atomic-write staging directory, not an entry)
+    assert_file_exists "/tmp/ws_expatomic/db/${USER}-EXP_MVFAIL"
+    [ -z "$(ls -A /tmp/ws_expatomic/db/.removed/ | grep -v '^\.write-tmp$')" ]
+    assert_dir_exists "$wsdir"
+
+    # restoring permissions lets the next run expire it normally (not as a stray!)
+    chmod 0700 /tmp/ws_expatomic/sp/.removed
+    run ws_expirer --config "$conf" -c
+    assert_success
+    refute_output --partial "stray workspace"
+    assert_output --regexp 'expiring .*-EXP_MVFAIL'
+    assert_file_not_exist "/tmp/ws_expatomic/db/${USER}-EXP_MVFAIL"
+    assert_dir_not_exists "$wsdir"
+}
+
+@test "ws_expirer skips directory removal when DB deleteEntry fails" {
+    exp_atomic_conf 0
+    wsdir=$(ws_allocate --config "$conf" EXP_DBDELFAIL 1)
+    ws_editdb --config "$conf" --not-kidding --add-time -5 EXP_DBDELFAIL > /dev/null
+    run ws_expirer --config "$conf" -c
+    assert_success
+
+    sed -i "s/^expired: .*/expired: 1000000000/" "/tmp/ws_expatomic/db/.removed/${USER}-EXP_DBDELFAIL-"*
+    chmod 0500 /tmp/ws_expatomic/db/.removed
+
+    run ws_expirer --config "$conf" -c
+    assert_success
+    assert_output --partial "failed to delete DB entry"
+    assert_output --partial "skipping directory deletion"
+    # both DB entry and deleted workspace directory remain intact
+    [ -n "$(ls -A /tmp/ws_expatomic/db/.removed/)" ]
+    [ -n "$(ls -A /tmp/ws_expatomic/sp/.removed/)" ]
 }

@@ -88,6 +88,27 @@ std::string generateMailDateFormat(const time_t time) {
     return std::string(timeString);
 }
 
+std::optional<std::string> generateICSDateFormat(const time_t time) {
+    // Generous buffer so strftime never runs out of room; RFC 5545 DATE-TIME also requires a
+    // 4-digit year (1000..9999, as glibc strftime does not zero-pad %Y for years < 1000).
+    char timeString[64];
+    struct tm tm_buf = {};
+    if (localtime_r(&time, &tm_buf) == nullptr) {
+        spdlog::warn("could not convert timestamp {} with localtime_r for ICS date", time);
+        return std::nullopt;
+    }
+    if (tm_buf.tm_year < -900 || tm_buf.tm_year > 8099) {
+        spdlog::warn("timestamp {} has year {} outside 4-digit ICS range", time, tm_buf.tm_year + 1900);
+        return std::nullopt;
+    }
+    const size_t len = std::strftime(timeString, sizeof(timeString), "%Y%m%dT%H%M00Z", &tm_buf);
+    if (len != 16) {
+        spdlog::warn("could not format timestamp {} as ICS date", time);
+        return std::nullopt;
+    }
+    return std::string(timeString, len);
+}
+
 std::string generateMessageID(const std::string& domain) {
     auto now = std::time(nullptr);
     auto pid = getpid();

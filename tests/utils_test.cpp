@@ -347,6 +347,47 @@ TEST_CASE("mail::generateMailDateFormat", "[mail]") {
     tzset();
 }
 
+TEST_CASE("mail::generateICSDateFormat", "[mail]") {
+    const char* old_tz = getenv("TZ");
+    const std::string saved_tz = old_tz ? old_tz : "";
+    const bool had_tz = old_tz != nullptr;
+
+    auto set_tz = [](const char* tz) {
+        setenv("TZ", tz, 1);
+        tzset();
+    };
+
+    SECTION("valid timestamps format as YYYYMMDDTHHMM00Z") {
+        set_tz("UTC");
+        REQUIRE(mail::generateICSDateFormat(0) == "19700101T000000Z");
+        REQUIRE(mail::generateICSDateFormat(1291038869) == "20101129T135400Z");
+        REQUIRE(mail::generateICSDateFormat(-86400) == "19691231T000000Z");
+        // boundaries of 4-digit RFC 5545 year range [1000..9999]
+        REQUIRE(mail::generateICSDateFormat(-30610224000) == "10000101T000000Z");
+        REQUIRE(mail::generateICSDateFormat(253402300799) == "99991231T235900Z");
+    }
+
+    SECTION("non-UTC timezone conversion is honored") {
+        set_tz("America/New_York");
+        REQUIRE(mail::generateICSDateFormat(1609459200) == "20201231T190000Z");
+    }
+
+    SECTION("non-4-digit and out-of-range timestamps return nullopt") {
+        set_tz("UTC");
+        REQUIRE_FALSE(mail::generateICSDateFormat(-30610224001).has_value()); // year 999
+        REQUIRE_FALSE(mail::generateICSDateFormat(300000000000).has_value()); // year 11476
+        REQUIRE_FALSE(mail::generateICSDateFormat(-62167219201).has_value()); // year -1
+        REQUIRE_FALSE(mail::generateICSDateFormat(LLONG_MAX).has_value());
+        REQUIRE_FALSE(mail::generateICSDateFormat(LLONG_MIN).has_value());
+    }
+
+    if (had_tz)
+        setenv("TZ", saved_tz.c_str(), 1);
+    else
+        unsetenv("TZ");
+    tzset();
+}
+
 TEST_CASE("utils::getFirstLine", "[utils]") {
     SECTION("returns text before the first newline") { REQUIRE(utils::getFirstLine("a\nb\nc") == "a"); }
     SECTION("no newline returns whole string") { REQUIRE(utils::getFirstLine("single") == "single"); }

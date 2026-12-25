@@ -6,6 +6,11 @@ setup() {
     export ws_name
 }
 
+teardown() {
+    chmod -R u+rwx /tmp/ws_relatomic 2>/dev/null || true
+    rm -rf /tmp/ws_relatomic /tmp/ws_relatomic.conf
+}
+
 @test "ws_release present" {
     which ws_release
 }
@@ -260,4 +265,86 @@ EOF
 
 cleanup() {
     ws_release $ws_name
+}
+
+rel_atomic_conf() {
+    conf=/tmp/ws_relatomic.conf
+    rm -rf /tmp/ws_relatomic "$conf"
+    mkdir -p /tmp/ws_relatomic/db/.removed /tmp/ws_relatomic/sp/.removed
+    echo relfs > /tmp/ws_relatomic/db/.ws_db_magic
+    cat > "$conf" <<EOF
+admins: [root]
+adminmail: [root@a.com]
+clustername: bats
+dbgid: $(id -g)
+dbuid: $(id -u)
+duration: 10
+maxextensions: 3
+smtphost: localhost
+mail_from: root@localhost
+default: relfs
+expirerlogpath: /tmp/ws_expirer.log
+deldirtimeout: 1
+workspaces:
+  relfs:
+    database: /tmp/ws_relatomic/db
+    deleted: .removed
+    keeptime: 7
+    spaces: [/tmp/ws_relatomic/sp]
+EOF
+}
+
+@test "ws_release --delete-data keeps DB entry when data deletion fails" {
+    rel_atomic_conf
+    wsdir=$(ws_allocate --config "$conf" REL_DELFAIL 5)
+    mkdir -p "$wsdir/locked"
+    echo "precious" > "$wsdir/locked/file"
+    chmod 0500 "$wsdir/locked"
+
+    run ws_release --config "$conf" --delete-data REL_DELFAIL
+    assert_failure
+    assert_output --partial "database entry kept!"
+
+    # active DB entry and surviving data stay intact; nothing leaked to .removed
+    assert_file_exists "/tmp/ws_relatomic/db/${USER}-REL_DELFAIL"
+    assert_file_exists "$wsdir/locked/file"
+    [ -z "$(ls -A /tmp/ws_relatomic/db/.removed/)" ]
+
+    # after fixing permissions, retry succeeds cleanly
+    chmod 0700 "$wsdir/locked"
+    run ws_release --config "$conf" --delete-data REL_DELFAIL
+    assert_success
+    assert_file_not_exist "/tmp/ws_relatomic/db/${USER}-REL_DELFAIL"
+    assert_dir_not_exists "$wsdir"
+}
+
+@test "ws_release rolls back DB entry when workspace directory move fails" {
+    rel_atomic_conf
+    wsdir=$(ws_allocate --config "$conf" REL_MVFAIL 5)
+    touch -m -d "2000-01-01" "$wsdir"
+    chmod 0500 /tmp/ws_relatomic/sp/.removed
+
+    run ws_release --config "$conf" REL_MVFAIL
+    assert_failure
+    assert_output --partial "workspace directory could not be moved to deleted path"
+
+    # DB entry was rolled back to active and no deleted entry remains
+    # (.write-tmp/ is the DB layer's atomic-write staging directory, not an entry)
+    assert_file_exists "/tmp/ws_relatomic/db/${USER}-REL_MVFAIL"
+    [ -z "$(ls -A /tmp/ws_relatomic/db/.removed/ | grep -v '^\.write-tmp$')" ]
+    assert_dir_exists "$wsdir"
+
+    # even an old mtime directory must NOT be treated as stray by ws_expirer
+    chmod 0700 /tmp/ws_relatomic/sp/.removed
+    run ws_expirer --config "$conf" -c
+    assert_success
+    assert_output --regexp 'keeping .*-REL_MVFAIL'
+    refute_output --partial "stray workspace"
+    assert_dir_exists "$wsdir"
+
+    # now release succeeds cleanly
+    run ws_release --config "$conf" REL_MVFAIL
+    assert_success
+    assert_file_not_exist "/tmp/ws_relatomic/db/${USER}-REL_MVFAIL"
+    assert_dir_not_exists "$wsdir"
 }

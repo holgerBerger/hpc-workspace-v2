@@ -33,6 +33,8 @@
 #include "fmt/ostream.h"
 #include "fmt/ranges.h" // IWYU pragma: keep
 // #include <iostream>
+#include <limits>
+#include <optional>
 #include <string>
 
 #include <syslog.h>
@@ -170,16 +172,6 @@ void commandline(po::variables_map& opt, string& filesystem, string& mailaddress
     }
 }
 
-// Generate the Date Format used for ics attachments from time_t
-std::string generateICSDateFormat(const time_t time) {
-    char timeString[std::size("yyyymmddThhmmssZ")];
-    struct tm tm_buf;
-    localtime_r(&time, &tm_buf);
-    std::strftime(std::data(timeString), std::size(timeString), "%Y%m%dT%H%M00Z", &tm_buf);
-    std::string s(timeString);
-    return s;
-}
-
 // Encode ics input for Base64
 std::string base64Encode(const std::string& input) {
     const std::string chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -201,16 +193,25 @@ std::string base64Encode(const std::string& input) {
     return result;
 }
 
-// Generate the ICS File
-std::string generateICS(const std::unique_ptr<DBEntry>& entry, const std::string clustername, time_t createtime) {
+// Generate the ICS File; returns std::nullopt if any timestamp is out of range or overflows
+std::optional<std::string> generateICS(const std::unique_ptr<DBEntry>& entry, const std::string clustername,
+                                       time_t createtime) {
     std::string wsname = entry->getId();
     time_t expirationtime = entry->getExpiration();
     std::string resource = entry->getFilesystem();
+    if (expirationtime < std::numeric_limits<time_t>::min() + 7200) {
+        spdlog::error("workspace <{}> expiration timestamp {} underflows ICS start time", wsname, expirationtime);
+        return std::nullopt;
+    }
     time_t starttime = expirationtime - 7200;
 
-    std::string starttimestr = generateICSDateFormat(starttime);
-    std::string expirationtimestr = generateICSDateFormat(expirationtime);
-    std::string createtimestr = generateICSDateFormat(createtime);
+    auto starttimestr = mail::generateICSDateFormat(starttime);
+    auto expirationtimestr = mail::generateICSDateFormat(expirationtime);
+    auto createtimestr = mail::generateICSDateFormat(createtime);
+    if (!starttimestr || !expirationtimestr || !createtimestr) {
+        spdlog::error("workspace <{}> has timestamp outside valid ICS date range", wsname);
+        return std::nullopt;
+    }
 
     std::size_t entryhash = std::hash<std::string>{}(entry->getId());
 
@@ -241,15 +242,15 @@ std::string generateICS(const std::unique_ptr<DBEntry>& entry, const std::string
 
     // EVENT
     ics << "BEGIN:VEVENT\r\n";
-    ics << "CREATED:" << createtimestr << CRLF;
-    ics << "DTSTAMP:" << createtimestr << CRLF;
+    ics << "CREATED:" << *createtimestr << CRLF;
+    ics << "DTSTAMP:" << *createtimestr << CRLF;
     ics << "UID:587a1aa6-" << entryhash << CRLF;
     ics << "DESCRIPTION:Workspace " << wsname << " will be deleted on host " << clustername << CRLF;
     ics << "LOCATION:" << clustername << ":" << resource << CRLF;
     ics << "SUMMARY:Workspace " << wsname << " expires" << CRLF;
-    ics << "DTSTART;TZID=Europe/Berlin:" << starttimestr << CRLF;
-    ics << "DTEND;TZID=Europe/Berlin:" << expirationtimestr << CRLF;
-    ics << "LAST_MODIFIED:" << createtimestr << CRLF;
+    ics << "DTSTART;TZID=Europe/Berlin:" << *starttimestr << CRLF;
+    ics << "DTEND;TZID=Europe/Berlin:" << *expirationtimestr << CRLF;
+    ics << "LAST_MODIFIED:" << *createtimestr << CRLF;
     ics << "CLASS:PRIVATE" << CRLF;
     ics << "END:VEVENT" << CRLF;
 
@@ -385,7 +386,9 @@ int main(int argc, char** argv) {
         userpattern = user::getUsername();
     }
 
-    auto grouplist = user::getGrouplist();
+    // groups for ACL evaluation: session groups ∪ NSS memberships of the real caller
+    // (user::getAclGroupList) - see user.cpp for the rationale
+    auto grouplist = user::getAclGroupList(user::getUsername());
     bool listgroups = false; // don't allow notifications for Group Workspaces yet
 
     // Only search in valid Filesystems
@@ -422,7 +425,9 @@ int main(int argc, char** argv) {
 
         // catch DB access errors, if DB directory or DB is accessible
         try {
-            for (auto const& id : db->matchPattern(name, userpattern, grouplist, false, listgroups)) {
+            // filter_owner: only send reminders for the user's own workspaces, not for those of a
+            // user whose name merely starts with the same prefix ("alice" vs "alice-bob")
+            for (auto const& id : db->matchPattern(name, userpattern, grouplist, false, listgroups, true)) {
                 std::unique_ptr<DBEntry> entry(db->readEntry(id, false));
                 if (entry) {
                     entrylist.push_back(std::move(entry)); // maybe incorrect use of std::unique_ptr
@@ -459,14 +464,17 @@ int main(int argc, char** argv) {
 
         const auto& entry = entrylist.front();
 
-        std::string ics = generateICS(entry, clustername, now);
+        auto ics = generateICS(entry, clustername, now);
+        if (!ics) {
+            exit(-2);
+        }
         if (debugflag) {
             spdlog::debug("Generated ICS content:");
-            spdlog::debug("{}", ics);
+            spdlog::debug("{}", *ics);
         }
-        // fmt::println(ics);
+        // fmt::println(*ics);
 
-        std::string completeMail = generateMail(entry, ics, mail_from, mail_to, clustername, now);
+        std::string completeMail = generateMail(entry, *ics, mail_from, mail_to, clustername, now);
         if (debugflag) {
             spdlog::debug("Generated email content:");
             spdlog::debug("{}", completeMail);

@@ -111,39 +111,40 @@ setup() {
 }
 
 @test "ws_allocate with -x, invalid extension, too many extensions, changing comment" {
-    run ws_allocate -x DOES_NOT_EXIST 10
+    ws_name=extensiontest-$RANDOM
+    run ws_allocate --yes -x DOES_NOT_EXIST 10
     assert_failure
     assert_output --partial "workspace does not exist, can not be extended!"
 
-    run ws_allocate extensiontest 10
+    run ws_allocate --yes "$ws_name" 10
     assert_success
     assert_output --partial "remaining time in days: 10"
 
-    run ws_allocate -x extensiontest 20
+    run ws_allocate --yes -x "$ws_name" 20
     assert_success
     assert_output --partial "extending workspace"
     assert_output --partial "remaining extensions  : 2"
     assert_output --partial "remaining time in days: 20"
 
-    run ws_allocate -c "add a comment" -x extensiontest 1
+    run ws_allocate --yes -c "add a comment" -x "$ws_name" 1
     assert_success
     assert_output --partial "changed comment"
     assert_output --partial "remaining extensions  : 2"
     # FIXME: is 2 correct here??
 
-    run ws_allocate -x extensiontest 5
+    run ws_allocate --yes -x "$ws_name" 5
     assert_success
     assert_output --partial "remaining extensions  : 1"
 
-    run ws_allocate -x extensiontest 10
+    run ws_allocate --yes -x "$ws_name" 10
     assert_success
     assert_output --partial "remaining extensions  : 0"
 
-    run ws_allocate -x extensiontest 15
+    run ws_allocate --yes -x "$ws_name" 15
     assert_failure
     assert_output --partial "no more extensions!"
 
-    ws_release extensiontest
+    ws_release "$ws_name"
 }
 
 @test "ws_allocate with writable group -G creates writable workspace" {

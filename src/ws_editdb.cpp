@@ -288,7 +288,9 @@ int main(int argc, char** argv) {
             continue;
         }
 
-        auto matchlist = db->matchPattern(pattern, userpattern, {}, listexpired, false);
+        // filter_owner: a caller who is neither root nor admin must not match (and rewrite) the
+        // entries of a user whose name merely starts with their own ("alice" vs "alice-bob")
+        auto matchlist = db->matchPattern(pattern, userpattern, {}, listexpired, false, true);
 
         // Use thread pool to collect entries in parallel
         global_pool
@@ -317,6 +319,9 @@ int main(int argc, char** argv) {
     // names of deleted entries planned as rename targets in this run, so collisions between
     // entries of this run are detected in dry-run mode as well
     std::set<WsID> reserved;
+
+    // set if any DB write failed, so main can exit nonzero
+    bool write_failed = false;
 
     for (const auto& entry : entrylist) {
         if (debugflag) {
@@ -380,7 +385,12 @@ int main(int argc, char** argv) {
                     spdlog::debug("updating entry");
                 }
                 entry->setExpiration(new_exp_value);
-                entry->writeEntry();
+                try {
+                    entry->writeEntry();
+                } catch (const DatabaseException& e) {
+                    spdlog::error("{}: could not save entry: {}", entry->getId(), e.what());
+                    write_failed = true;
+                }
             }
         }
 
@@ -395,7 +405,12 @@ int main(int argc, char** argv) {
                     spdlog::debug("updating entry");
                 }
                 entry->setExpired(new_exp_value);
-                entry->writeEntry();
+                try {
+                    entry->writeEntry();
+                } catch (const DatabaseException& e) {
+                    spdlog::error("{}: could not save entry: {}", entry->getId(), e.what());
+                    write_failed = true;
+                }
             }
         }
 
@@ -450,4 +465,5 @@ int main(int argc, char** argv) {
             }
         }
     }
+    return write_failed ? 1 : 0;
 }

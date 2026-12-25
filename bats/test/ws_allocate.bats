@@ -270,39 +270,40 @@ setup() {
 }
 
 @test "ws_allocate with -x, invalid extension, too many extensions, changing comment" {
+    ws_name=extensiontest-$RANDOM
     run ws_allocate --config bats/ws.conf -x DOES_NOT_EXIST 10
     assert_failure
     assert_output --partial "workspace does not exist, can not be extended!"
 
-    run ws_allocate --config bats/ws.conf extensiontest 10
+    run ws_allocate --config bats/ws.conf "$ws_name" 10
     assert_success
     assert_output --partial "remaining time in days: 10"
 
-    run ws_allocate --yes --config bats/ws.conf -x extensiontest 20
+    run ws_allocate --yes --config bats/ws.conf -x "$ws_name" 20
     assert_success
     assert_output --partial "extending workspace"
     assert_output --partial "remaining extensions  : 2"
     assert_output --partial "remaining time in days: 20"
 
-    run ws_allocate --yes --config bats/ws.conf -c "add a comment" -x extensiontest 1
+    run ws_allocate --yes --config bats/ws.conf -c "add a comment" -x "$ws_name" 1
     assert_success
     assert_output --partial "changed comment"
     assert_output --partial "remaining extensions  : 2"
     # FIXME: is 2 correct here??
 
-    run ws_allocate --yes --config bats/ws.conf -x extensiontest 5
+    run ws_allocate --yes --config bats/ws.conf -x "$ws_name" 5
     assert_success
     assert_output --partial "remaining extensions  : 1"
 
-    run ws_allocate --yes --config bats/ws.conf -x extensiontest 10
+    run ws_allocate --yes --config bats/ws.conf -x "$ws_name" 10
     assert_success
     assert_output --partial "remaining extensions  : 0"
 
-    run ws_allocate --yes --config bats/ws.conf -x extensiontest 15
+    run ws_allocate --yes --config bats/ws.conf -x "$ws_name" 15
     assert_failure
     assert_output --partial "no more extensions!"
 
-    rm -f /tmp/ws/ws2-db/${USER}-extensiontest
+    rm -f /tmp/ws/ws2-db/${USER}-$ws_name
 }
 
 @test "ws_allocate change comment (no extension)" {
@@ -644,6 +645,98 @@ EOF
     [ ! -e "$symdir" ]
     rm -f "$symdir"
     rm -rf "$target" "/tmp/ws/ws1-db/${USER}-SYMTARGET"
+}
+
+@test "ws_allocate maxuserworkspaces enforces exact limit with >= and allows reuse/extend at limit" {
+    local base="/tmp/ws_quota_exact_$RANDOM"
+    local conf="$base/ws.conf"
+    rm -rf "$base"
+    mkdir -p "$base/ws1-db/.removed" "$base/ws1/.removed"
+    echo ws1 > "$base/ws1-db/.ws_db_magic"
+    cat > "$conf" <<EOF
+admins: [root]
+adminmail: [root@a.com]
+clustername: bats
+dbgid: 2
+dbuid: 2
+duration: 31
+maxextensions: 3
+smtphost: localhost
+default: ws1
+maxuserworkspaces: 1
+workspaces:
+  ws1:
+    database: $base/ws1-db
+    deleted: .removed
+    keeptime: 7
+    spaces: [$base/ws1]
+EOF
+
+    # 1st workspace allowed (count 0 < 1)
+    run ws_allocate --config "$conf" -F ws1 FIRSTWS 10
+    assert_success
+
+    # Reusing and extending the existing workspace at limit must still succeed
+    run ws_allocate --config "$conf" -F ws1 FIRSTWS 10
+    assert_success
+    assert_output --partial "reusing workspace"
+
+    run ws_allocate --yes --config "$conf" -F ws1 -x FIRSTWS 20
+    assert_success
+    assert_output --partial "extending workspace"
+
+    # Creating a 2nd workspace must fail (1 >= 1; pre-fix > allowed 2 workspaces)
+    run ws_allocate --config "$conf" -F ws1 SECONDWS 10
+    assert_failure
+    assert_output --partial "too many workspaces"
+    [ ! -e "$base/ws1-db/${USER}-SECONDWS" ]
+
+    rm -rf "$base"
+}
+
+@test "ws_allocate maxuserworkspaces counts workspaces on CREATE-only filesystems without LIST" {
+    local base="/tmp/ws_quota_createonly_$RANDOM"
+    local conf="$base/ws.conf"
+    rm -rf "$base"
+    mkdir -p "$base/ws1-db/.removed" "$base/ws1/.removed" "$base/ws2-db/.removed" "$base/ws2/.removed"
+    echo ws1 > "$base/ws1-db/.ws_db_magic"
+    echo ws2 > "$base/ws2-db/.ws_db_magic"
+    cat > "$conf" <<EOF
+admins: [root]
+adminmail: [root@a.com]
+clustername: bats
+dbgid: 2
+dbuid: 2
+duration: 31
+maxextensions: 3
+smtphost: localhost
+default: ws2
+maxuserworkspaces: 1
+workspaces:
+  ws1:
+    database: $base/ws1-db
+    deleted: .removed
+    keeptime: 7
+    user_acl: ["+${USER}:create"]
+    spaces: [$base/ws1]
+  ws2:
+    database: $base/ws2-db
+    deleted: .removed
+    keeptime: 7
+    spaces: [$base/ws2]
+EOF
+
+    # Allocate 1 workspace on CREATE-only ws1 (LIST is denied)
+    run ws_allocate --config "$conf" -F ws1 CREATEONLYWS 10
+    assert_success
+
+    # ws2 must still see the workspace on ws1 and reject a 2nd workspace
+    run ws_allocate --config "$conf" -F ws2 OTHERFSWS 10
+    assert_failure
+    assert_output --partial "too many workspaces"
+    [ ! -e "$base/ws2-db/${USER}-OTHERFSWS" ]
+
+    rm -rf "$base"
 }
 
 cleanup() {

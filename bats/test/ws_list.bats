@@ -530,6 +530,27 @@ EOF
     assert_output --regexp "until deletion       : 17 days"
 }
 
+@test "ws_list -T multithreaded prints header first and never interleaves rows" {
+    local prefix="mt_table_${RANDOM}_"
+    for i in $(seq -w 1 12); do
+        ws_allocate --config bats/ws.conf -F ws1 "${prefix}${i}" 5 >/dev/null
+    done
+
+    run ws_list --config bats/ws.conf -T -n 8 "${prefix}*"
+    for i in $(seq -w 1 12); do
+        ws_release --config bats/ws.conf -F ws1 "${prefix}${i}" >/dev/null 2>&1 || true
+    done
+
+    assert_success
+    # Header must be lines 1-2, followed by 12 intact rows (14 lines total)
+    assert_equal "${#lines[@]}" "14"
+    [[ "${lines[0]}" =~ ^ID[[:space:]] ]]
+    [[ "${lines[1]}" =~ ^= ]]
+    for i in $(seq -w 1 12); do
+        assert_output --partial "${prefix}${i}"
+    done
+}
+
 cleanup() {
     ws_release --config bats/ws.conf $ws_name
     assert_failure

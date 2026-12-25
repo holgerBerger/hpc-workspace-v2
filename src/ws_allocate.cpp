@@ -195,7 +195,10 @@ void commandline(po::variables_map& opt, string& name, int& duration, string& fi
 
     // check if expiration mail is enabled for any filesystem
     bool fs_expiration_mail = false;
-    for (const auto& fs : config.validFilesystems(user, user::getGrouplist(), ws::CREATE)) {
+    // NOTE: ACLs are always evaluated against the real calling user, never against the
+    // (option, possibly empty) -u value; the NSS-union group list keeps deny entries for
+    // groups that exist only in the group database visible to the stale session list
+    for (const auto& fs : config.validFilesystems(user, user::getAclGroupList(user::getUsername()), ws::CREATE)) {
         fs_expiration_mail = fs_expiration_mail || config.getFsConfig(fs).expirationmail;
     }
 
@@ -261,12 +264,17 @@ void commandline(po::variables_map& opt, string& name, int& duration, string& fi
  *
  *  return true if ok and false if not
  */
-bool validateFsAndGroup(const Config& config, const po::variables_map& opt, const std::string username) {
+bool validateFsAndGroup(const Config& config, const po::variables_map& opt, const std::string username,
+                        ws::intent intent) {
     if (traceflag)
         spdlog::trace("validateFsAndGroup(username={})", username);
 
+    // session groups: the groups this process can really act with right now, used for the
+    // -g group assignment checks below
     // auto groupnames=getgroupnames(username); // FIXME:  use getGrouplist ?
     auto groupnames = user::getGrouplist();
+    // NSS-union groups: full set for filesystem ACL evaluation (see user::getAclGroupList)
+    auto aclgroupnames = user::getAclGroupList(user::getUsername());
 
     // if a group was given, check if a valid group was given
     if (opt.count("groupreadable") && opt["groupreadable"].as<string>() != "") {
@@ -282,9 +290,10 @@ bool validateFsAndGroup(const Config& config, const po::variables_map& opt, cons
         }
     }
 
-    // if the user specifies a filesystem, he must be allowed to use it
+    // if the user specifies a filesystem, he must be allowed to use it for the operation
+    // being performed: extensions must be checked against EXTEND, not CREATE (secreview #3)
     if (opt.count("filesystem")) {
-        auto validfs = config.validFilesystems(username, groupnames, ws::CREATE);
+        auto validfs = config.validFilesystems(username, aclgroupnames, intent);
         if (!canFind(validfs, opt["filesystem"].as<string>()) && getuid() != 0) {
             spdlog::error("You are not allowed to use the specified filesystem!");
             return false;
@@ -322,17 +331,12 @@ bool validateDuration(const Config& config, const std::string filesystem, int& d
     return true;
 }
 
-// count workspaces of user, in all valid filesystems
+// count workspaces of user across all configured filesystems (including CREATE-only
+// filesystems or ones where LIST access was later restricted)
 int countWorkspaces(const Config& config, const std::string username, const std::vector<std::string>& grouplist) {
     int counter = 0;
 
-    // where to list from?
-    vector<string> fslist;
-    vector<string> validfs = config.validFilesystems(username, grouplist, ws::LIST);
-    fslist = validfs;
-
-    vector<std::unique_ptr<DBEntry>> entrylist;
-    vector<std::unique_ptr<Database>> dblist;
+    vector<string> fslist = config.Filesystems();
     std::unique_ptr<Database> db;
 
     // iterate over filesystems
@@ -342,13 +346,14 @@ int countWorkspaces(const Config& config, const std::string username, const std:
 
         try {
             db = std::unique_ptr<Database>(config.openDB(fs));
+            // filter_owner: the glob "<username>-*" also matches the entries of users whose name
+            // starts with "<username>-", do not count them against this user's quota
+            auto matchlist = db->matchPattern("*", username, grouplist, false, false, true);
+            counter += matchlist.size();
         } catch (DatabaseException& e) {
             spdlog::error(e.what());
             continue;
         }
-
-        auto matchlist = db->matchPattern("*", username, grouplist, false, false);
-        counter += matchlist.size();
     }
 
     spdlog::debug("countWorkspaces: counter={}", counter);
@@ -373,9 +378,18 @@ bool allocate(const Config& config, const po::variables_map& opt, int duration, 
     long exp;
 
     std::string username = user::getUsername(); // current user
+    // groups for ACL evaluation: session groups ∪ NSS memberships of the real caller
+    // (user::getAclGroupList), computed once; the FIXME notes about the ACL *subject*
+    // (getUsername vs user_option) below still apply
+    const auto aclgrouplist = user::getAclGroupList(username);
+
+    // ACL intent of this operation: extending must be authorized against EXTEND, new
+    // allocations against CREATE (secreview #3; the -x path used to check CREATE everywhere,
+    // bypassing "-fs:extend" denies with -F and blocking extend-only users up-front)
+    const ws::intent op_intent = extensionflag ? ws::EXTEND : ws::CREATE;
 
     // get valid filesystems to bail out if there is none
-    auto valid_filesystems = config.validFilesystems(user::getUsername(), user::getGrouplist(), ws::CREATE);
+    auto valid_filesystems = config.validFilesystems(username, aclgrouplist, op_intent);
 
     if (valid_filesystems.size() == 0) {
         spdlog::error("no valid filesystems in configuration, can not allocate");
@@ -385,7 +399,9 @@ bool allocate(const Config& config, const po::variables_map& opt, int duration, 
     // validate filesystem and group given on command line
     // NOTE: when -u was not given, validate against the calling user: an empty name matches no
     // user_acl entry and would deny access to any filesystem that has ACLs configured
-    if (!validateFsAndGroup(config, opt, user_option.empty() ? username : user_option)) {
+    // FIXME: with -u the subject is the target user even for extensions, so a non-root caller
+    // extending via -F is authorized against the target's rights, not the caller's (secreview #3)
+    if (!validateFsAndGroup(config, opt, user_option.empty() ? username : user_option, op_intent)) {
         // fmt::print(stderr, "Error  : aborting!\n");
         exit(-2);
     }
@@ -397,26 +413,11 @@ bool allocate(const Config& config, const po::variables_map& opt, int duration, 
         searchlist.push_back(opt["filesystem"].as<string>());
     } else {
         if (extensionflag)
-            searchlist =
-                config.validFilesystems(user::getUsername(), user::getGrouplist(),
-                                        ws::EXTEND); // FIXME: getUsername or user_option? getGrouplist uses current uid
+            searchlist = config.validFilesystems(username, aclgrouplist,
+                                                 ws::EXTEND); // FIXME: getUsername or user_option?
         else
-            searchlist =
-                config.validFilesystems(user::getUsername(), user::getGrouplist(),
-                                        ws::CREATE); // FIXME: getUsername or user_option? getGrouplist uses current uid
-    }
-
-    //
-    // check if there is already too many workspaces
-    //
-    if (config.maxuserworkspaces() > 0) {
-        auto grouplist = user::getGrouplist();
-        if (countWorkspaces(config, username, grouplist) > config.maxuserworkspaces()) {
-            spdlog::error("too many workspaces for user <{}>, exceeding per-user limit of {}, failing.", username,
-                          config.maxuserworkspaces());
-            syslog(LOG_ERR, "user <%s> exceeding workspace number limit", username.c_str());
-            return false;
-        }
+            searchlist = config.validFilesystems(username, aclgrouplist,
+                                                 ws::CREATE); // FIXME: getUsername or user_option?
     }
 
     //
@@ -495,6 +496,19 @@ bool allocate(const Config& config, const po::variables_map& opt, int duration, 
     // consume an extension
 
     if (ws_exists) {
+        // The entry was addressed by the concatenated ID "<user>-<name>", which is ambiguous
+        // across the dash: caller "alice" reaches the entry of user "alice-bob" (workspace
+        // "project") by asking for name "bob-project". When acting in our own name (no -u, or -u
+        // with our own name), authorize against the stored owner, not the ID (legacy entries
+        // without a stored owner keep working via the heuristic fallback in belongsTo()). A
+        // delegate (-u for another user, non-root) is governed by the group membership and
+        // directory access checks below, root is not restricted here.
+        if (!user::isRoot() && (user_option.empty() || user_option == username) && !dbentry->belongsTo(username)) {
+            spdlog::error("workspace <{}> exists, but belongs to <{}>, not to you.", dbentry->getId(),
+                          dbentry->getUsername());
+            exit(-1); // FIXME: bad for testing
+        }
+
         auto wsdir = dbentry->getWSPath();
         int extension = 0;
         long expiration = 0;
@@ -694,6 +708,17 @@ bool allocate(const Config& config, const po::variables_map& opt, int duration, 
             return false;
         }
 
+        // Reusing or extending an existing workspace does not create a new one, so enforce
+        // maxuserworkspaces (with >=) only before creating a new workspace.
+        if (config.maxuserworkspaces() > 0) {
+            if (countWorkspaces(config, owner, aclgrouplist) >= config.maxuserworkspaces()) {
+                spdlog::error("too many workspaces for user <{}>, exceeding per-user limit of {}, failing.", owner,
+                              config.maxuserworkspaces());
+                syslog(LOG_ERR, "user <%s> exceeding workspace number limit", owner.c_str());
+                return false;
+            }
+        }
+
         // if it does not exist, create it
         spdlog::info("creating workspace.");
 
@@ -735,8 +760,16 @@ bool allocate(const Config& config, const po::variables_map& opt, int duration, 
         auto expiration = time(NULL) + duration * 24 * 3600;
 
         auto id = fmt::format("{}-{}", owner, name);
-        creationDB->createEntry(id, owner, wsdir, time(NULL), expiration, reminder, extensions, groupflag, primarygroup,
-                                mailaddress, comment);
+        try {
+            creationDB->createEntry(id, owner, wsdir, time(NULL), expiration, reminder, extensions, groupflag,
+                                    primarygroup, mailaddress, comment);
+        } catch (const DatabaseException& e) {
+            // The workspace directory exists but has no DB entry. ws_expirer treats such
+            // directories as strays and removes them in a later run, so no data is silently
+            // lost and the user can retry the allocation.
+            spdlog::error("could not save DB entry for new workspace <{}>: {}", wsdir, e.what());
+            return false;
+        }
 
         fmt::print("{}\n", wsdir);
         fmt::print(stderr, "remaining extensions  : {}\n", extensions);

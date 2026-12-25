@@ -30,6 +30,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdlib>
 #include <filesystem>
 #include <set>
 #include <string>
@@ -66,8 +67,6 @@
     #include <sys/mount.h>
     #include <sys/param.h>
 #endif
-// for getgrpnam
-#include <grp.h>
 #include <sys/types.h>
 
 #include <syslog.h>
@@ -77,8 +76,6 @@
 #endif
 
 #include "caps.h"
-
-#include <gsl/pointers>
 
 #include "spdlog/spdlog.h"
 
@@ -205,16 +202,16 @@ string FilesystemDBV1::createWorkspace(const string name, const string user_opti
     gid_t tgid = getgid();
 
     if (user_option.length() > 0) {
-        gsl::not_null<struct passwd*> pws = getpwnam(user_option.c_str());
-        tuid = pws->pw_uid;
-        tgid = pws->pw_gid;
+        if (!user::getUidGid(user_option, tuid, tgid)) {
+            spdlog::error("user <{}> does not exist!", user_option);
+            close(wsfd);
+            unlink(wsdir.c_str());
+            exit(-1);
+        }
     }
 
     if (groupname != "") {
-        gsl::not_null<struct group*> grp = getgrnam(groupname.c_str());
-        if (grp) {
-            tgid = grp->gr_gid;
-        }
+        user::getGid(groupname, tgid);
     }
 
     caps.raise_cap({CAP_CHOWN}, utils::SrcPos(__FILE__, __LINE__, __func__));
@@ -267,7 +264,7 @@ void FilesystemDBV1::createEntry(const WsID id, const string username, const str
 // groupworkspaces flag determines if content of DB entry has to be checked for correct group
 //  unittest: yes
 vector<WsID> FilesystemDBV1::matchPattern(const string pattern, const string user, const vector<string> groups,
-                                          const bool deleted, const bool groupworkspaces) {
+                                          const bool deleted, const bool groupworkspaces, const bool filter_owner) {
     if (traceflag)
         spdlog::trace("matchPattern(pattern={},user={},groups={},deleted={},groupworkspace={})", pattern, user, groups,
                       deleted, groupworkspaces);
@@ -336,10 +333,35 @@ vector<WsID> FilesystemDBV1::matchPattern(const string pattern, const string use
         filepattern = fmt::format("{}-{}", user, pattern);
 
     // scan filesystem
+    vector<WsID> ids;
     if (deleted)
-        return listdir(cppfs::path(config->database(fs)) / config->deletedPath(fs), filepattern);
+        ids = listdir(cppfs::path(config->database(fs)) / config->deletedPath(fs), filepattern);
     else
-        return listdir(config->database(fs), filepattern);
+        ids = listdir(config->database(fs), filepattern);
+
+    // The file pattern is a "<user>-<name>" glob, so requesting user "alice" also matches the
+    // entries of user "alice-bob" (their IDs start with "alice-"). Drop the foreign entries by
+    // checking the owner each entry stores. Skipped for group workspaces (the pattern is "*-<name>"
+    // there and entries legitimately belong to other users), for a wildcard user pattern, and for
+    // an empty user. Entries that can not be read stay in the list: their ID already matched the
+    // glob (nothing extra is disclosed), hiding them would swallow the DB corruption errors the
+    // callers report on their own readEntry, and no caller may act on an entry it can not read.
+    if (filter_owner && !groupworkspaces && !user.empty() && user.find_first_of("*?[\\") == string::npos) {
+        vector<WsID> filtered;
+        for (auto const& id : ids) {
+            try {
+                if (readEntry(id, deleted)->belongsTo(user))
+                    filtered.push_back(id);
+                else if (debugflag)
+                    spdlog::debug("matchPattern: dropping entry <{}> not owned by <{}>", id, user);
+            } catch (DatabaseException& e) {
+                filtered.push_back(id);
+            }
+        }
+        ids = filtered;
+    }
+
+    return ids;
 }
 
 // read entry
@@ -629,6 +651,18 @@ string DBEntryV1::getUsername() const {
     return utils::getOwner(id);
 }
 
+// Owner authorization, see db.h. The stored `user` field is exact and is compared directly.
+// Entries read from a legacy database have no `user` field: instead of denying everything (which
+// would lock users out of their own workspaces until the DB has been rewritten), fall back to the
+// same best-effort heuristic getUsername() uses. The heuristic resolves the ID against the user
+// database, so it is correct for the common case of a username without dashes.
+bool DBEntryV1::belongsTo(const string& user) const {
+    if (!username.empty()) {
+        return username == user;
+    }
+    return getUsername() == user;
+}
+
 long DBEntryV1::getCreation() const { return creation; }
 
 string DBEntryV1::getWSPath() const { return workspace; };
@@ -828,60 +862,162 @@ void DBEntryV1::renameAsExpired(const WsID& new_id) {
 
 // change release date (mark as released and not expired)
 // write DB entry
-// move DB entry to releases entries
+// move DB entry to released entries, choosing a collision-free name across both DB and workspace deleted dirs
 void DBEntryV1::release(time_t& timestamp_time) {
     if (traceflag)
         spdlog::trace("release({})", timestamp_time);
 
-    // TODO: is this ctrl-c save? should it be ignored for all of this?
-    // probably ok, even if there is some partial state, ws_expirer would deal with it
-
-    string timestamp = fmt::format("{}", timestamp_time);
-
-    released = time(NULL); // now
-    writeEntry();
+    if (timestamp_time <= 0) {
+        throw DatabaseException(fmt::format("refusing to release {}: invalid timestamp {}", id, timestamp_time));
+    }
 
     auto wsconfig = parent_db->getconfig()->getFsConfig(filesystem);
-    cppfs::path dbtarget = cppfs::path(wsconfig.database) / cppfs::path(wsconfig.deletedPath) /
-                           cppfs::path(fmt::format("{}-{}", id, timestamp));
+    auto db_deleted_dir = cppfs::path(wsconfig.database) / wsconfig.deletedPath;
+    auto ws_deleted_dir = cppfs::path(workspace).remove_filename() / wsconfig.deletedPath;
+
+    const uid_t dbuid = parent_db->getconfig()->dbuid();
+    struct CapGuard {
+        uid_t uid;
+        bool active = false;
+        ~CapGuard() {
+            if (active)
+                caps.lower_cap({CAP_DAC_OVERRIDE, CAP_FOWNER}, uid, utils::SrcPos(__FILE__, __LINE__, __func__));
+        }
+        void raise() {
+            caps.raise_cap({CAP_FOWNER, CAP_DAC_OVERRIDE}, utils::SrcPos(__FILE__, __LINE__, __func__));
+            active = true;
+        }
+        void lower() {
+            if (active) {
+                caps.lower_cap({CAP_DAC_OVERRIDE, CAP_FOWNER}, uid, utils::SrcPos(__FILE__, __LINE__, __func__));
+                active = false;
+            }
+        }
+    } cap_guard{dbuid};
+
+    // Find a free "<id>-<ts>" name in both deleted areas before mutating the DB entry,
+    // so an existing file/dir/dangling-symlink is never overwritten and a failure leaves
+    // the live entry untouched.
+    const int maxtries = 1000;
+    time_t used_ts = 0;
+    cppfs::path dbtarget;
+    for (int i = 0; i < maxtries; i++) {
+        time_t candidate_ts = timestamp_time + i;
+        WsID candidate = fmt::format("{}-{}", id, candidate_ts);
+
+        cap_guard.raise();
+        bool ws_taken = nameTaken(ws_deleted_dir / candidate);
+
+        // for filesystem with root_squash, we need to be DB user here (uid and gid as a pair)
+        caps.become_db(utils::SrcPos(__FILE__, __LINE__, __func__));
+        bool db_taken = nameTaken(db_deleted_dir / candidate);
+        cap_guard.lower();
+
+        if (!ws_taken && !db_taken) {
+            used_ts = candidate_ts;
+            dbtarget = db_deleted_dir / candidate;
+            break;
+        }
+    }
+    if (used_ts == 0) {
+        throw DatabaseException(fmt::format("no free name found to release {} after {} tries", id, maxtries));
+    }
+    timestamp_time = used_ts;
 
     if (debugflag)
         spdlog::debug("dbtarget={}", dbtarget.string());
 
-    caps.raise_cap({CAP_FOWNER, CAP_DAC_OVERRIDE}, utils::SrcPos(__FILE__, __LINE__, __func__));
+    const long prev_released = released;
+    const string prev_dbfilepath = dbfilepath;
 
-    // for filesystem with root_squash, we need to be DB user here (uid and gid as a pair)
-    caps.become_db(utils::SrcPos(__FILE__, __LINE__, __func__));
-
-    // check if target exists, as std::filesystem::rename does delete target if it exists
-    // in case of collision, delay and wait for 1s resolution (but increment to avoid glitches)
-    if (cppfs::exists(dbtarget)) {
-        spdlog::info("delaying to avoid name collision");
-        sleep(1);
-        timestamp_time++;
-        timestamp = fmt::format("{}", timestamp_time);
-        // create name again with new timestamp
-        dbtarget = cppfs::path(wsconfig.database) / cppfs::path(wsconfig.deletedPath) /
-                   cppfs::path(fmt::format("{}-{}", id, timestamp));
-    }
+    released = time(NULL); // now
+    writeEntry();
 
     // do the rename with collision free name
-    try {
+    cap_guard.raise();
+    caps.become_db(utils::SrcPos(__FILE__, __LINE__, __func__));
+    if (debugflag)
+        spdlog::debug("rename({}, {})", prev_dbfilepath, dbtarget.string());
+    std::error_code ec;
+    cppfs::rename(prev_dbfilepath, dbtarget, ec);
+    cap_guard.lower();
+
+    if (ec) {
         if (debugflag)
-            spdlog::debug("rename({}, {})", dbfilepath, dbtarget.string());
-        cppfs::rename(dbfilepath, dbtarget);
-        dbfilepath = dbtarget.string(); // entry knows now the new name, for remove, but is not persistent
-    } catch (const std::filesystem::filesystem_error& e) {
-        auto euid = geteuid();
-        caps.lower_cap({CAP_DAC_OVERRIDE, CAP_FOWNER}, parent_db->getconfig()->dbuid(),
-                       utils::SrcPos(__FILE__, __LINE__, __func__));
-        if (debugflag)
-            spdlog::error("{} (euid={})", e.what(), euid);
+            spdlog::error("{} ({})", ec.message(), prev_dbfilepath);
+        // restore pre-release state on the live entry before throwing
+        released = prev_released;
+        try {
+            writeEntry();
+        } catch (const std::exception& we) {
+            spdlog::error("could not restore live DB entry {} after failed move: {}", prev_dbfilepath, we.what());
+        }
         throw DatabaseException("database entry could not be deleted!");
     }
 
-    caps.lower_cap({CAP_DAC_OVERRIDE, CAP_FOWNER}, parent_db->getconfig()->dbuid(),
-                   utils::SrcPos(__FILE__, __LINE__, __func__));
+    rollback_released = prev_released;
+    rollback_dbfilepath = prev_dbfilepath;
+    dbfilepath = dbtarget.string(); // entry knows now the new name, for remove/unrelease
+}
+
+// roll back release() when moving the workspace directory failed, so a live directory is
+// never stranded without an active DB entry (which ws_expirer would delete as stray)
+void DBEntryV1::unrelease() {
+    if (traceflag)
+        spdlog::trace("unrelease()");
+
+    if (rollback_dbfilepath.empty() || dbfilepath == rollback_dbfilepath) {
+        throw DatabaseException(fmt::format("entry {} has no pending release move to roll back", id));
+    }
+
+    const uid_t dbuid = parent_db->getconfig()->dbuid();
+    caps.raise_cap({CAP_FOWNER, CAP_DAC_OVERRIDE}, utils::SrcPos(__FILE__, __LINE__, __func__));
+    caps.become_db(utils::SrcPos(__FILE__, __LINE__, __func__));
+    bool live_taken = false;
+    std::exception_ptr check_err;
+    try {
+        live_taken = nameTaken(rollback_dbfilepath);
+    } catch (...) {
+        check_err = std::current_exception();
+    }
+    caps.lower_cap({CAP_DAC_OVERRIDE, CAP_FOWNER}, dbuid, utils::SrcPos(__FILE__, __LINE__, __func__));
+    if (check_err)
+        std::rethrow_exception(check_err);
+    if (live_taken) {
+        throw DatabaseException(
+            fmt::format("cannot roll back DB entry {} -> {}: target already exists", dbfilepath, rollback_dbfilepath));
+    }
+
+    // restore the `released` field while the file is still in the deleted area, then move it
+    // back. A failed field write must not abort the rollback: stranding the entry in the
+    // deleted area while the workspace directory is live would let ws_expirer remove it as
+    // stray, so log and rename back with the stale field instead.
+    released = rollback_released;
+    try {
+        writeEntry();
+    } catch (const std::exception& we) {
+        spdlog::error("could not update released field of {} during rollback: {} - renaming the entry back with the "
+                      "stale field",
+                      id, we.what());
+    }
+
+    caps.raise_cap({CAP_FOWNER, CAP_DAC_OVERRIDE}, utils::SrcPos(__FILE__, __LINE__, __func__));
+    caps.become_db(utils::SrcPos(__FILE__, __LINE__, __func__));
+    if (debugflag)
+        spdlog::debug("rollback rename({}, {})", dbfilepath, rollback_dbfilepath);
+    std::error_code ec;
+    cppfs::rename(dbfilepath, rollback_dbfilepath, ec);
+    caps.lower_cap({CAP_DAC_OVERRIDE, CAP_FOWNER}, dbuid, utils::SrcPos(__FILE__, __LINE__, __func__));
+
+    if (ec) {
+        throw DatabaseException(
+            fmt::format("rollback of DB entry failed ({}). REPAIR MANUALLY: rename {} to {}, otherwise ws_expirer "
+                        "removes the workspace as stray!",
+                        ec.message(), dbfilepath, rollback_dbfilepath));
+    }
+
+    dbfilepath = rollback_dbfilepath;
+    rollback_dbfilepath.clear();
 }
 
 // set expired (not released)
@@ -937,24 +1073,78 @@ std::string DBEntryV1::expire(const std::string timestamp) {
 
     // DB part
 
+    const long prev_expired = expired;
+    const string prev_dbfilepath = dbfilepath;
+
     // update expired entry so we can later see when this was expired by this method
     expired = time(0L); // insteaf of making long from string again, just get time again as in caller
     writeEntry(true); // the option makes sure the writeEntry does not drop privileges, this is important for ws_expirer
                       // which is run as root or user but has to capabilities to drop
 
     // filesystem part
-    try {
+    if (debugflag)
+        spdlog::debug("rename({}, {})", prev_dbfilepath, dbtarget.string());
+    std::error_code ec;
+    cppfs::rename(prev_dbfilepath, dbtarget, ec);
+    if (ec) {
         if (debugflag)
-            spdlog::debug("rename({}, {})", dbfilepath, dbtarget.string());
-        cppfs::rename(dbfilepath, dbtarget);
-        dbfilepath = dbtarget.string(); // entry knows now the new name, for remove, but is not persistent
-    } catch (const std::filesystem::filesystem_error& e) {
-        if (debugflag)
-            spdlog::error("{}", e.what());
+            spdlog::error("{}", ec.message());
+        expired = prev_expired;
+        try {
+            writeEntry(true);
+        } catch (const std::exception& we) {
+            spdlog::error("could not restore live DB entry {} after failed move: {}", prev_dbfilepath, we.what());
+        }
         throw DatabaseException("database entry could not be deleted!");
     }
 
+    rollback_expired = prev_expired;
+    rollback_dbfilepath = prev_dbfilepath;
+    dbfilepath = dbtarget.string(); // entry knows now the new name, for remove/unexpire
+
     return used_ts;
+}
+
+// roll back expire() when moving the workspace directory failed, so a live directory is
+// never stranded without an active DB entry (which ws_expirer would delete as stray)
+void DBEntryV1::unexpire() {
+    if (traceflag)
+        spdlog::trace("unexpire()");
+
+    if (rollback_dbfilepath.empty() || dbfilepath == rollback_dbfilepath) {
+        throw DatabaseException(fmt::format("entry {} has no pending expire move to roll back", id));
+    }
+    if (nameTaken(rollback_dbfilepath)) {
+        throw DatabaseException(
+            fmt::format("cannot roll back DB entry {} -> {}: target already exists", dbfilepath, rollback_dbfilepath));
+    }
+
+    // restore the `expired` field while still in the deleted area, then rename back. A failed
+    // field write must not abort the rollback: stranding the entry in the deleted area while
+    // the workspace directory is live would let ws_expirer remove it as stray, so log and
+    // rename back with the stale field instead.
+    expired = rollback_expired;
+    try {
+        writeEntry(true);
+    } catch (const std::exception& we) {
+        spdlog::error("could not update expired field of {} during rollback: {} - renaming the entry back with the "
+                      "stale field",
+                      id, we.what());
+    }
+
+    if (debugflag)
+        spdlog::debug("rollback rename({}, {})", dbfilepath, rollback_dbfilepath);
+    std::error_code ec;
+    cppfs::rename(dbfilepath, rollback_dbfilepath, ec);
+    if (ec) {
+        throw DatabaseException(
+            fmt::format("rollback of DB entry failed ({}). REPAIR MANUALLY: rename {} to {}, otherwise ws_expirer "
+                        "removes the workspace as stray!",
+                        ec.message(), dbfilepath, rollback_dbfilepath));
+    }
+
+    dbfilepath = rollback_dbfilepath;
+    rollback_dbfilepath.clear();
 }
 
 // remove DB entry
@@ -967,9 +1157,14 @@ void DBEntryV1::remove() {
     if (debugflag)
         spdlog::debug("deleting db entry file {}", dbfilepath);
 
-    cppfs::remove(dbfilepath);
+    std::error_code ec;
+    cppfs::remove(dbfilepath, ec);
 
     caps.lower_cap({CAP_DAC_OVERRIDE}, getConfig()->dbuid(), utils::SrcPos(__FILE__, __LINE__, __func__));
+
+    if (ec) {
+        throw DatabaseException(fmt::format("could not remove DB entry {}: {}", dbfilepath, ec.message()));
+    }
 
     syslog(LOG_INFO, "removed db entry <%s> for user <%s>.", id.c_str(), user::getUsername().c_str());
 }
@@ -1067,15 +1262,6 @@ void DBEntryV1::writeEntry(const bool calledasroot) {
         caps.become_db(utils::SrcPos(__FILE__, __LINE__, __func__));
     }
 
-    // write entry to DB file, overwrite existing contents <<<< this is the critical write operation
-    // if the write fails, the entry is not saved and the user is notified
-    // TODO: might be better to rename the file instead of overwriting, try to write to a temp file first
-    //       and rename it afterwards, or rename the old file back if it fails, or write to a new file and rename
-    //       it to the old name.
-    //       Question is:
-    //       - under which circumstances should we rename the old file back if the write fails?
-    //         there is not even always a file at the first place.
-    //       - what is a good name/location for the backup file/or the temp file? risk of collisions?
     if (group.length() > 0) {
         // for group workspaces, we set the x-bit
         perm = 0744;
@@ -1083,62 +1269,144 @@ void DBEntryV1::writeEntry(const bool calledasroot) {
         perm = 0644;
     }
 
-    // Open the entry file directly instead of via ofstream: O_NOFOLLOW refuses to follow a
-    // symlink planted at the entry path (a privileged process would otherwise truncate and
-    // overwrite an arbitrary target file), and fchmod/fchown below act on this fd, so the
-    // path is never re-resolved after the open. mode&~umask applies at creation, fchmod
-    // corrects it on the fd regardless of umask before the fd becomes visible as final.
-    int fd = open(dbfilepath.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, perm);
-    bool writeok = fd != -1;
-    if (!writeok) {
-        spdlog::error("could not open DB file <{}>: {}! Database entry not saved!", dbfilepath, std::strerror(errno));
-    } else {
-        const char* buf = entrytext.data();
-        size_t left = entrytext.size();
-        while (left > 0) {
-            ssize_t written = write(fd, buf, left);
-            if (written == -1) {
-                if (errno == EINTR)
-                    continue;
-                break;
-            }
-            buf += written;
-            left -= static_cast<size_t>(written);
-        }
-        writeok = left == 0;
-        if (!writeok) {
-            spdlog::error("could not write DB file! Please check if the outcome is as expected, "
-                          "you might have to make a backup of the workspace to prevent loss of data!");
-            if (debugflag)
-                spdlog::debug("{}", std::strerror(errno));
-        }
-    }
+    // Atomic write: the entry is never truncated in place. The new content is serialized into a
+    // temporary file inside <entrydir>/.write-tmp/, fsynced, given the final mode/owner on the
+    // fd, and then rename()d over the entry. rename() within a directory is atomic, so
+    // concurrent readers see either the old or the new entry, never a truncated one, and a crash
+    // or I/O error can only ever leave the previous entry intact. Every failure removes the
+    // temp file and throws DatabaseException, so no caller can continue with a write that did
+    // not happen. The .write-tmp/ subdirectory is invisible to DB scans because dirEntries() is
+    // called with dirs=false, so only regular files at the top level of the database directory
+    // are ever matched.
+    const cppfs::path entrypath(dbfilepath);
+    const cppfs::path tmpdir = entrypath.parent_path() / ".write-tmp";
 
+    int fd = -1;         // -1 until mkstemp succeeds
+    int dfd = -1;        // -1 until the staging directory is opened
+    std::string tmppath; // empty until mkstemp succeeds
+
+    // Failure path: drop the half-written temp file, reset to the lowered (DB user) identity,
+    // and report. cap_set_flag(CLEAR) is a no-op for capabilities that were never raised, so
+    // lowering the full set is safe on every failure path.
+    auto fail = [&](const std::string& msg) -> void {
+        if (fd != -1) {
+            close(fd);
+            fd = -1;
+        }
+        if (dfd != -1) {
+            close(dfd);
+            dfd = -1;
+        }
+        if (!tmppath.empty()) {
+            std::error_code rem_ec;
+            cppfs::remove(cppfs::path(tmppath), rem_ec);
+        }
+        if (!calledasroot)
+            caps.lower_cap({CAP_FOWNER, CAP_DAC_OVERRIDE, CAP_CHOWN}, dbuid,
+                           utils::SrcPos(__FILE__, __LINE__, __func__));
+        spdlog::error("{}", msg);
+        throw DatabaseException(msg);
+    };
+
+    std::error_code ec;
+    cppfs::create_directories(tmpdir, ec);
+    if (ec)
+        fail(fmt::format("could not create temporary write directory <{}>: {}", tmpdir.string(), ec.message()));
+
+    // Make the staging area private to the DB user. Opened with O_NOFOLLOW|O_DIRECTORY so a
+    // planted symlink is refused instead of followed, and mode/owner are applied on the fd, so
+    // the directory is never re-resolved. Otherwise the caller would own the directory and
+    // could swap temp files in flight.
+    //
+    // The directory may already exist owned by another user: an earlier write by a different
+    // caller in capabilities mode, a different dbuid from another config, or a root run of
+    // ws_expirer in setuid mode. fchmod() on a foreign-owned directory needs CAP_FOWNER
+    // (permitted via the file caps in capabilities mode; raise_cap() switches to root in
+    // setuid mode), and opening a root-owned 0700 directory needs the root identity too.
+    // In user mode raise_cap()/lower_cap() are no-ops and the caller owns the directory.
     if (!calledasroot)
         caps.raise_cap({CAP_FOWNER}, utils::SrcPos(__FILE__, __LINE__, __func__));
-    if (writeok && fchmod(fd, perm) != 0) {
-        spdlog::error("could not change permissions of database entry");
-        if (debugflag)
-            spdlog::error("{}", std::strerror(errno));
+
+    dfd = open(tmpdir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dfd == -1)
+        fail(fmt::format("could not open temporary write directory <{}>: {}", tmpdir.string(), std::strerror(errno)));
+    if (fchmod(dfd, 0700) != 0)
+        fail(fmt::format("could not set permissions of <{}>: {}", tmpdir.string(), std::strerror(errno)));
+
+    // hand the directory to the DB user whenever we can: capabilities mode (CAP_CHOWN
+    // permitted) or setuid mode (root right now). Without this, the next write by another
+    // user could not even open the 0700 directory. Skipped in user mode, where the caller
+    // owns the directory and could not chown to dbuid anyway.
+    if (caps.hasCaps() || caps.isSetuid()) {
+        if (!calledasroot && caps.hasCaps())
+            caps.raise_cap({CAP_CHOWN}, utils::SrcPos(__FILE__, __LINE__, __func__));
+        if (fchown(dfd, dbuid, dbgid) != 0)
+            fail(fmt::format("could not change owner of <{}>: {}", tmpdir.string(), std::strerror(errno)));
+        if (!calledasroot && caps.hasCaps())
+            caps.lower_cap({CAP_CHOWN}, dbuid, utils::SrcPos(__FILE__, __LINE__, __func__));
     }
 
+    close(dfd);
+    dfd = -1;
+
     if (!calledasroot)
-        caps.lower_cap({CAP_FOWNER, CAP_DAC_OVERRIDE}, dbuid, utils::SrcPos(__FILE__, __LINE__, __func__));
+        caps.lower_cap({CAP_FOWNER}, dbuid, utils::SrcPos(__FILE__, __LINE__, __func__));
+
+    // mkstemp() creates the temp file with O_EXCL (never follows or overwrites an existing path,
+    // so a planted symlink is not written through) and a unique name. The final rename() replaces
+    // the entry path atomically.
+    std::string tmplstr = (tmpdir / (entrypath.filename().string() + ".tmp.XXXXXX")).string();
+    std::vector<char> tmpl(tmplstr.begin(), tmplstr.end());
+    tmpl.push_back('\0');
+    fd = mkstemp(tmpl.data());
+    if (fd == -1)
+        fail(fmt::format("could not create temporary DB file for <{}>: {}", dbfilepath, std::strerror(errno)));
+    tmppath = tmpl.data();
+
+    const char* buf = entrytext.data();
+    size_t left = entrytext.size();
+    while (left > 0) {
+        ssize_t written = write(fd, buf, left);
+        if (written == -1) {
+            if (errno == EINTR)
+                continue;
+            fail(fmt::format("could not write temporary DB file <{}>: {}", tmppath, std::strerror(errno)));
+        }
+        buf += written;
+        left -= static_cast<size_t>(written);
+    }
+
+    // flush to stable storage before the rename makes the entry visible
+    if (fsync(fd) != 0)
+        fail(fmt::format("could not fsync temporary DB file <{}>: {}", tmppath, std::strerror(errno)));
+
+    // mode and owner are applied on the fd, so the path is never re-resolved afterwards
+    if (!calledasroot)
+        caps.raise_cap({CAP_FOWNER}, utils::SrcPos(__FILE__, __LINE__, __func__));
+    if (fchmod(fd, perm) != 0)
+        fail(fmt::format("could not change permissions of temporary DB file <{}>: {}", tmppath, std::strerror(errno)));
 
     // if we have caps, we have to change owner, in setuid mode we created it as correct user
     if (caps.hasCaps()) {
         if (!calledasroot)
             caps.raise_cap({CAP_CHOWN}, utils::SrcPos(__FILE__, __LINE__, __func__));
-        if (writeok && fchown(fd, dbuid, dbgid)) {
-            caps.lower_cap({CAP_CHOWN}, dbuid, utils::SrcPos(__FILE__, __LINE__, __func__));
-            spdlog::error("could not change owner of database entry.");
-        }
+        if (fchown(fd, dbuid, dbgid) != 0)
+            fail(fmt::format("could not change owner of temporary DB file <{}>: {}", tmppath, std::strerror(errno)));
         if (!calledasroot)
             caps.lower_cap({CAP_CHOWN}, dbuid, utils::SrcPos(__FILE__, __LINE__, __func__));
     }
 
-    if (fd != -1)
-        close(fd);
+    // atomically replace the entry; still running with DAC_OVERRIDE raised and the DB identity
+    std::error_code rn_ec;
+    cppfs::rename(tmppath, dbfilepath, rn_ec);
+    close(fd);
+    fd = -1;
+    if (rn_ec)
+        fail(fmt::format("could not move temporary DB file onto <{}>: {}", dbfilepath, rn_ec.message()));
+    tmppath.clear(); // the temp file is now the entry; nothing left to clean up
+
+    if (!calledasroot)
+        caps.lower_cap({CAP_FOWNER, CAP_DAC_OVERRIDE}, dbuid, utils::SrcPos(__FILE__, __LINE__, __func__));
 }
 
 // return config of parent DB

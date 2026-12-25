@@ -3,6 +3,7 @@
 
 #include <ctime>
 #include <curl/curl.h>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -30,6 +31,10 @@ bool sendCurl(const std::string& smtpUrl, const std::string& mail_from, std::vec
 
 // Generate the Date Format used for Mime Mails from time_t
 std::string generateMailDateFormat(const time_t time);
+
+// Generate the Date Format used for ICS calendar attachments from time_t;
+// returns std::nullopt if the timestamp is out of range or cannot be formatted as YYYYMMDDTHHMM00Z.
+std::optional<std::string> generateICSDateFormat(const time_t time);
 
 // Generate a message ID from current time, PID, and Random component
 // Domain parameter is required - no default
