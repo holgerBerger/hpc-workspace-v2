@@ -331,17 +331,12 @@ bool validateDuration(const Config& config, const std::string filesystem, int& d
     return true;
 }
 
-// count workspaces of user, in all valid filesystems
+// count workspaces of user across all configured filesystems (including CREATE-only
+// filesystems or ones where LIST access was later restricted)
 int countWorkspaces(const Config& config, const std::string username, const std::vector<std::string>& grouplist) {
     int counter = 0;
 
-    // where to list from?
-    vector<string> fslist;
-    vector<string> validfs = config.validFilesystems(username, grouplist, ws::LIST);
-    fslist = validfs;
-
-    vector<std::unique_ptr<DBEntry>> entrylist;
-    vector<std::unique_ptr<Database>> dblist;
+    vector<string> fslist = config.Filesystems();
     std::unique_ptr<Database> db;
 
     // iterate over filesystems
@@ -351,15 +346,14 @@ int countWorkspaces(const Config& config, const std::string username, const std:
 
         try {
             db = std::unique_ptr<Database>(config.openDB(fs));
+            // filter_owner: the glob "<username>-*" also matches the entries of users whose name
+            // starts with "<username>-", do not count them against this user's quota
+            auto matchlist = db->matchPattern("*", username, grouplist, false, false, true);
+            counter += matchlist.size();
         } catch (DatabaseException& e) {
             spdlog::error(e.what());
             continue;
         }
-
-        // filter_owner: the glob "<username>-*" also matches the entries of users whose name
-        // starts with "<username>-", do not count them against this user's quota
-        auto matchlist = db->matchPattern("*", username, grouplist, false, false, true);
-        counter += matchlist.size();
     }
 
     spdlog::debug("countWorkspaces: counter={}", counter);
@@ -424,18 +418,6 @@ bool allocate(const Config& config, const po::variables_map& opt, int duration, 
         else
             searchlist = config.validFilesystems(username, aclgrouplist,
                                                  ws::CREATE); // FIXME: getUsername or user_option?
-    }
-
-    //
-    // check if there is already too many workspaces
-    //
-    if (config.maxuserworkspaces() > 0) {
-        if (countWorkspaces(config, username, aclgrouplist) > config.maxuserworkspaces()) {
-            spdlog::error("too many workspaces for user <{}>, exceeding per-user limit of {}, failing.", username,
-                          config.maxuserworkspaces());
-            syslog(LOG_ERR, "user <%s> exceeding workspace number limit", username.c_str());
-            return false;
-        }
     }
 
     //
@@ -724,6 +706,17 @@ bool allocate(const Config& config, const po::variables_map& opt, int duration, 
         if (for_other_user && !user::exists(owner)) {
             spdlog::error("user <{}> does not exist, can not create workspace.", owner);
             return false;
+        }
+
+        // Reusing or extending an existing workspace does not create a new one, so enforce
+        // maxuserworkspaces (with >=) only before creating a new workspace.
+        if (config.maxuserworkspaces() > 0) {
+            if (countWorkspaces(config, owner, aclgrouplist) >= config.maxuserworkspaces()) {
+                spdlog::error("too many workspaces for user <{}>, exceeding per-user limit of {}, failing.", owner,
+                              config.maxuserworkspaces());
+                syslog(LOG_ERR, "user <%s> exceeding workspace number limit", owner.c_str());
+                return false;
+            }
         }
 
         // if it does not exist, create it
