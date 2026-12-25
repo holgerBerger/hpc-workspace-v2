@@ -320,6 +320,9 @@ int main(int argc, char** argv) {
     // entries of this run are detected in dry-run mode as well
     std::set<WsID> reserved;
 
+    // set if any DB write failed, so main can exit nonzero
+    bool write_failed = false;
+
     for (const auto& entry : entrylist) {
         if (debugflag) {
             spdlog::debug("Id: {} ({})", entry->getId(), entry->getWSPath());
@@ -382,7 +385,12 @@ int main(int argc, char** argv) {
                     spdlog::debug("updating entry");
                 }
                 entry->setExpiration(new_exp_value);
-                entry->writeEntry();
+                try {
+                    entry->writeEntry();
+                } catch (const DatabaseException& e) {
+                    spdlog::error("{}: could not save entry: {}", entry->getId(), e.what());
+                    write_failed = true;
+                }
             }
         }
 
@@ -397,7 +405,12 @@ int main(int argc, char** argv) {
                     spdlog::debug("updating entry");
                 }
                 entry->setExpired(new_exp_value);
-                entry->writeEntry();
+                try {
+                    entry->writeEntry();
+                } catch (const DatabaseException& e) {
+                    spdlog::error("{}: could not save entry: {}", entry->getId(), e.what());
+                    write_failed = true;
+                }
             }
         }
 
@@ -452,4 +465,5 @@ int main(int argc, char** argv) {
             }
         }
     }
+    return write_failed ? 1 : 0;
 }

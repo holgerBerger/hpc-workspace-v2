@@ -457,8 +457,16 @@ void restore(const string name, const string target, const string username, cons
                 string src_group = source_entry->getGroup();
                 if (!src_group.empty()) {
                     target_entry->setGroup(src_group);
-                    target_entry->writeEntry();
-                    // writeEntry() lowers CAP_DAC_OVERRIDE; re-raise for source DB removal
+                    try {
+                        target_entry->writeEntry();
+                    } catch (const DatabaseException& ex) {
+                        // The data has already been moved; a failed flag write must not prevent
+                        // the source DB entry from being removed below.
+                        spdlog::error("could not update group flag on target entry: {}", ex.what());
+                        restore_failed = true;
+                    }
+                    // writeEntry() lowers CAP_DAC_OVERRIDE on every path (success or failure);
+                    // re-raise for source DB removal
                     caps.raise_cap({CAP_DAC_OVERRIDE}, utils::SrcPos(__FILE__, __LINE__, __func__));
                     caps.become_db(utils::SrcPos(__FILE__, __LINE__, __func__));
                 }

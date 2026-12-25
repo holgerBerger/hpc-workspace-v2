@@ -329,8 +329,9 @@ EOF
     assert_output --partial "workspace directory could not be moved to deleted path"
 
     # DB entry was rolled back to active and no deleted entry remains
+    # (.write-tmp/ is the DB layer's atomic-write staging directory, not an entry)
     assert_file_exists "/tmp/ws_relatomic/db/${USER}-REL_MVFAIL"
-    [ -z "$(ls -A /tmp/ws_relatomic/db/.removed/)" ]
+    [ -z "$(ls -A /tmp/ws_relatomic/db/.removed/ | grep -v '^\.write-tmp$')" ]
     assert_dir_exists "$wsdir"
 
     # even an old mtime directory must NOT be treated as stray by ws_expirer

@@ -755,8 +755,9 @@ EOF
     assert_output --partial "rolling back DB expiration"
 
     # live DB entry and workspace directory are preserved; no split-brain entry in .removed
+    # (.write-tmp/ is the DB layer's atomic-write staging directory, not an entry)
     assert_file_exists "/tmp/ws_expatomic/db/${USER}-EXP_MVFAIL"
-    [ -z "$(ls -A /tmp/ws_expatomic/db/.removed/)" ]
+    [ -z "$(ls -A /tmp/ws_expatomic/db/.removed/ | grep -v '^\.write-tmp$')" ]
     assert_dir_exists "$wsdir"
 
     # restoring permissions lets the next run expire it normally (not as a stray!)

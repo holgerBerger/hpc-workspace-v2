@@ -30,6 +30,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdlib>
 #include <filesystem>
 #include <set>
 #include <string>
@@ -991,9 +992,18 @@ void DBEntryV1::unrelease() {
             fmt::format("cannot roll back DB entry {} -> {}: target already exists", dbfilepath, rollback_dbfilepath));
     }
 
-    // restore the `released` field while the file is still in the deleted area, then move it back
+    // restore the `released` field while the file is still in the deleted area, then move it
+    // back. A failed field write must not abort the rollback: stranding the entry in the
+    // deleted area while the workspace directory is live would let ws_expirer remove it as
+    // stray, so log and rename back with the stale field instead.
     released = rollback_released;
-    writeEntry();
+    try {
+        writeEntry();
+    } catch (const std::exception& we) {
+        spdlog::error("could not update released field of {} during rollback: {} - renaming the entry back with the "
+                      "stale field",
+                      id, we.what());
+    }
 
     caps.raise_cap({CAP_FOWNER, CAP_DAC_OVERRIDE}, utils::SrcPos(__FILE__, __LINE__, __func__));
     caps.become_db(utils::SrcPos(__FILE__, __LINE__, __func__));
@@ -1113,9 +1123,18 @@ void DBEntryV1::unexpire() {
             fmt::format("cannot roll back DB entry {} -> {}: target already exists", dbfilepath, rollback_dbfilepath));
     }
 
-    // restore the `expired` field while still in the deleted area, then rename back
+    // restore the `expired` field while still in the deleted area, then rename back. A failed
+    // field write must not abort the rollback: stranding the entry in the deleted area while
+    // the workspace directory is live would let ws_expirer remove it as stray, so log and
+    // rename back with the stale field instead.
     expired = rollback_expired;
-    writeEntry(true);
+    try {
+        writeEntry(true);
+    } catch (const std::exception& we) {
+        spdlog::error("could not update expired field of {} during rollback: {} - renaming the entry back with the "
+                      "stale field",
+                      id, we.what());
+    }
 
     if (debugflag)
         spdlog::debug("rollback rename({}, {})", dbfilepath, rollback_dbfilepath);
@@ -1247,15 +1266,6 @@ void DBEntryV1::writeEntry(const bool calledasroot) {
         caps.become_db(utils::SrcPos(__FILE__, __LINE__, __func__));
     }
 
-    // write entry to DB file, overwrite existing contents <<<< this is the critical write operation
-    // if the write fails, the entry is not saved and the user is notified
-    // TODO: might be better to rename the file instead of overwriting, try to write to a temp file first
-    //       and rename it afterwards, or rename the old file back if it fails, or write to a new file and rename
-    //       it to the old name.
-    //       Question is:
-    //       - under which circumstances should we rename the old file back if the write fails?
-    //         there is not even always a file at the first place.
-    //       - what is a good name/location for the backup file/or the temp file? risk of collisions?
     if (group.length() > 0) {
         // for group workspaces, we set the x-bit
         perm = 0744;
@@ -1263,62 +1273,144 @@ void DBEntryV1::writeEntry(const bool calledasroot) {
         perm = 0644;
     }
 
-    // Open the entry file directly instead of via ofstream: O_NOFOLLOW refuses to follow a
-    // symlink planted at the entry path (a privileged process would otherwise truncate and
-    // overwrite an arbitrary target file), and fchmod/fchown below act on this fd, so the
-    // path is never re-resolved after the open. mode&~umask applies at creation, fchmod
-    // corrects it on the fd regardless of umask before the fd becomes visible as final.
-    int fd = open(dbfilepath.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, perm);
-    bool writeok = fd != -1;
-    if (!writeok) {
-        spdlog::error("could not open DB file <{}>: {}! Database entry not saved!", dbfilepath, std::strerror(errno));
-    } else {
-        const char* buf = entrytext.data();
-        size_t left = entrytext.size();
-        while (left > 0) {
-            ssize_t written = write(fd, buf, left);
-            if (written == -1) {
-                if (errno == EINTR)
-                    continue;
-                break;
-            }
-            buf += written;
-            left -= static_cast<size_t>(written);
-        }
-        writeok = left == 0;
-        if (!writeok) {
-            spdlog::error("could not write DB file! Please check if the outcome is as expected, "
-                          "you might have to make a backup of the workspace to prevent loss of data!");
-            if (debugflag)
-                spdlog::debug("{}", std::strerror(errno));
-        }
-    }
+    // Atomic write: the entry is never truncated in place. The new content is serialized into a
+    // temporary file inside <entrydir>/.write-tmp/, fsynced, given the final mode/owner on the
+    // fd, and then rename()d over the entry. rename() within a directory is atomic, so
+    // concurrent readers see either the old or the new entry, never a truncated one, and a crash
+    // or I/O error can only ever leave the previous entry intact. Every failure removes the
+    // temp file and throws DatabaseException, so no caller can continue with a write that did
+    // not happen. The .write-tmp/ subdirectory is invisible to DB scans because dirEntries() is
+    // called with dirs=false, so only regular files at the top level of the database directory
+    // are ever matched.
+    const cppfs::path entrypath(dbfilepath);
+    const cppfs::path tmpdir = entrypath.parent_path() / ".write-tmp";
 
+    int fd = -1;         // -1 until mkstemp succeeds
+    int dfd = -1;        // -1 until the staging directory is opened
+    std::string tmppath; // empty until mkstemp succeeds
+
+    // Failure path: drop the half-written temp file, reset to the lowered (DB user) identity,
+    // and report. cap_set_flag(CLEAR) is a no-op for capabilities that were never raised, so
+    // lowering the full set is safe on every failure path.
+    auto fail = [&](const std::string& msg) -> void {
+        if (fd != -1) {
+            close(fd);
+            fd = -1;
+        }
+        if (dfd != -1) {
+            close(dfd);
+            dfd = -1;
+        }
+        if (!tmppath.empty()) {
+            std::error_code rem_ec;
+            cppfs::remove(cppfs::path(tmppath), rem_ec);
+        }
+        if (!calledasroot)
+            caps.lower_cap({CAP_FOWNER, CAP_DAC_OVERRIDE, CAP_CHOWN}, dbuid,
+                           utils::SrcPos(__FILE__, __LINE__, __func__));
+        spdlog::error("{}", msg);
+        throw DatabaseException(msg);
+    };
+
+    std::error_code ec;
+    cppfs::create_directories(tmpdir, ec);
+    if (ec)
+        fail(fmt::format("could not create temporary write directory <{}>: {}", tmpdir.string(), ec.message()));
+
+    // Make the staging area private to the DB user. Opened with O_NOFOLLOW|O_DIRECTORY so a
+    // planted symlink is refused instead of followed, and mode/owner are applied on the fd, so
+    // the directory is never re-resolved. Otherwise the caller would own the directory and
+    // could swap temp files in flight.
+    //
+    // The directory may already exist owned by another user: an earlier write by a different
+    // caller in capabilities mode, a different dbuid from another config, or a root run of
+    // ws_expirer in setuid mode. fchmod() on a foreign-owned directory needs CAP_FOWNER
+    // (permitted via the file caps in capabilities mode; raise_cap() switches to root in
+    // setuid mode), and opening a root-owned 0700 directory needs the root identity too.
+    // In user mode raise_cap()/lower_cap() are no-ops and the caller owns the directory.
     if (!calledasroot)
         caps.raise_cap({CAP_FOWNER}, utils::SrcPos(__FILE__, __LINE__, __func__));
-    if (writeok && fchmod(fd, perm) != 0) {
-        spdlog::error("could not change permissions of database entry");
-        if (debugflag)
-            spdlog::error("{}", std::strerror(errno));
+
+    dfd = open(tmpdir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dfd == -1)
+        fail(fmt::format("could not open temporary write directory <{}>: {}", tmpdir.string(), std::strerror(errno)));
+    if (fchmod(dfd, 0700) != 0)
+        fail(fmt::format("could not set permissions of <{}>: {}", tmpdir.string(), std::strerror(errno)));
+
+    // hand the directory to the DB user whenever we can: capabilities mode (CAP_CHOWN
+    // permitted) or setuid mode (root right now). Without this, the next write by another
+    // user could not even open the 0700 directory. Skipped in user mode, where the caller
+    // owns the directory and could not chown to dbuid anyway.
+    if (caps.hasCaps() || caps.isSetuid()) {
+        if (!calledasroot && caps.hasCaps())
+            caps.raise_cap({CAP_CHOWN}, utils::SrcPos(__FILE__, __LINE__, __func__));
+        if (fchown(dfd, dbuid, dbgid) != 0)
+            fail(fmt::format("could not change owner of <{}>: {}", tmpdir.string(), std::strerror(errno)));
+        if (!calledasroot && caps.hasCaps())
+            caps.lower_cap({CAP_CHOWN}, dbuid, utils::SrcPos(__FILE__, __LINE__, __func__));
     }
 
+    close(dfd);
+    dfd = -1;
+
     if (!calledasroot)
-        caps.lower_cap({CAP_FOWNER, CAP_DAC_OVERRIDE}, dbuid, utils::SrcPos(__FILE__, __LINE__, __func__));
+        caps.lower_cap({CAP_FOWNER}, dbuid, utils::SrcPos(__FILE__, __LINE__, __func__));
+
+    // mkstemp() creates the temp file with O_EXCL (never follows or overwrites an existing path,
+    // so a planted symlink is not written through) and a unique name. The final rename() replaces
+    // the entry path atomically.
+    std::string tmplstr = (tmpdir / (entrypath.filename().string() + ".tmp.XXXXXX")).string();
+    std::vector<char> tmpl(tmplstr.begin(), tmplstr.end());
+    tmpl.push_back('\0');
+    fd = mkstemp(tmpl.data());
+    if (fd == -1)
+        fail(fmt::format("could not create temporary DB file for <{}>: {}", dbfilepath, std::strerror(errno)));
+    tmppath = tmpl.data();
+
+    const char* buf = entrytext.data();
+    size_t left = entrytext.size();
+    while (left > 0) {
+        ssize_t written = write(fd, buf, left);
+        if (written == -1) {
+            if (errno == EINTR)
+                continue;
+            fail(fmt::format("could not write temporary DB file <{}>: {}", tmppath, std::strerror(errno)));
+        }
+        buf += written;
+        left -= static_cast<size_t>(written);
+    }
+
+    // flush to stable storage before the rename makes the entry visible
+    if (fsync(fd) != 0)
+        fail(fmt::format("could not fsync temporary DB file <{}>: {}", tmppath, std::strerror(errno)));
+
+    // mode and owner are applied on the fd, so the path is never re-resolved afterwards
+    if (!calledasroot)
+        caps.raise_cap({CAP_FOWNER}, utils::SrcPos(__FILE__, __LINE__, __func__));
+    if (fchmod(fd, perm) != 0)
+        fail(fmt::format("could not change permissions of temporary DB file <{}>: {}", tmppath, std::strerror(errno)));
 
     // if we have caps, we have to change owner, in setuid mode we created it as correct user
     if (caps.hasCaps()) {
         if (!calledasroot)
             caps.raise_cap({CAP_CHOWN}, utils::SrcPos(__FILE__, __LINE__, __func__));
-        if (writeok && fchown(fd, dbuid, dbgid)) {
-            caps.lower_cap({CAP_CHOWN}, dbuid, utils::SrcPos(__FILE__, __LINE__, __func__));
-            spdlog::error("could not change owner of database entry.");
-        }
+        if (fchown(fd, dbuid, dbgid) != 0)
+            fail(fmt::format("could not change owner of temporary DB file <{}>: {}", tmppath, std::strerror(errno)));
         if (!calledasroot)
             caps.lower_cap({CAP_CHOWN}, dbuid, utils::SrcPos(__FILE__, __LINE__, __func__));
     }
 
-    if (fd != -1)
-        close(fd);
+    // atomically replace the entry; still running with DAC_OVERRIDE raised and the DB identity
+    std::error_code rn_ec;
+    cppfs::rename(tmppath, dbfilepath, rn_ec);
+    close(fd);
+    fd = -1;
+    if (rn_ec)
+        fail(fmt::format("could not move temporary DB file onto <{}>: {}", dbfilepath, rn_ec.message()));
+    tmppath.clear(); // the temp file is now the entry; nothing left to clean up
+
+    if (!calledasroot)
+        caps.lower_cap({CAP_FOWNER, CAP_DAC_OVERRIDE}, dbuid, utils::SrcPos(__FILE__, __LINE__, __func__));
 }
 
 // return config of parent DB

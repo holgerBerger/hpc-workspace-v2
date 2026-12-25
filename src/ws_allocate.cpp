@@ -767,8 +767,16 @@ bool allocate(const Config& config, const po::variables_map& opt, int duration, 
         auto expiration = time(NULL) + duration * 24 * 3600;
 
         auto id = fmt::format("{}-{}", owner, name);
-        creationDB->createEntry(id, owner, wsdir, time(NULL), expiration, reminder, extensions, groupflag, primarygroup,
-                                mailaddress, comment);
+        try {
+            creationDB->createEntry(id, owner, wsdir, time(NULL), expiration, reminder, extensions, groupflag,
+                                    primarygroup, mailaddress, comment);
+        } catch (const DatabaseException& e) {
+            // The workspace directory exists but has no DB entry. ws_expirer treats such
+            // directories as strays and removes them in a later run, so no data is silently
+            // lost and the user can retry the allocation.
+            spdlog::error("could not save DB entry for new workspace <{}>: {}", wsdir, e.what());
+            return false;
+        }
 
         fmt::print("{}\n", wsdir);
         fmt::print(stderr, "remaining extensions  : {}\n", extensions);

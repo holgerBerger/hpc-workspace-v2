@@ -358,15 +358,34 @@ teardown() {
 }
 
 @test "ws_restore detects duplicate workspace IDs across filesystems" {
-    ws_name=duplicate-test-$RANDOM
     target_name=duplicate-target-$RANDOM
-    wsdir1=$(ws_allocate --config bats/ws.conf -F ws1 $ws_name)
-    wsdir2=$(ws_allocate --config bats/ws.conf -F ws2 $ws_name)
-    ws_release --config bats/ws.conf -F ws1 $ws_name
-    ws_release --config bats/ws.conf -F ws2 $ws_name
-    wsid=$(ws_restore --config bats/ws.conf -l | grep $ws_name | head -1)
+    # The duplicate-ID condition only arises when both releases stamp their
+    # deleted-area entry "<id>-<ts>" with the same wall-clock second. Two
+    # sequential ws_release calls are far enough apart on a loaded or ASAN build
+    # that they frequently straddle a second boundary, so release both
+    # concurrently and retry until the two IDs actually collide. This makes the
+    # precondition independent of subprocess timing instead of relying on luck.
+    wsid=""
+    for attempt in {1..8}; do
+        ws_name=duplicate-test-$RANDOM-$attempt
+        ws_allocate --config bats/ws.conf -F ws1 $ws_name >/dev/null
+        ws_allocate --config bats/ws.conf -F ws2 $ws_name >/dev/null
+        ws_release --config bats/ws.conf -F ws1 $ws_name >/dev/null 2>&1 &
+        ws_release --config bats/ws.conf -F ws2 $ws_name >/dev/null 2>&1 &
+        wait
+        id1=$(ws_restore --config bats/ws.conf -F ws1 -l -b | grep -F -- "$ws_name" | head -1)
+        id2=$(ws_restore --config bats/ws.conf -F ws2 -l -b | grep -F -- "$ws_name" | head -1)
+        if [ -n "$id1" ] && [ "$id1" = "$id2" ]; then
+            wsid=$id1
+            break
+        fi
+    done
+    if [ -z "$wsid" ]; then
+        echo "could not produce a duplicate workspace ID in 8 attempts" >&2
+        return 1
+    fi
     target_dir=$(ws_allocate --config bats/ws.conf $target_name)
-    run ws_restore_notest --config bats/ws.conf $wsid $target_name
+    run ws_restore_notest --config bats/ws.conf "$wsid" $target_name
     assert_output --partial "not unique"
     assert_output --partial "please give filesystem with -F"
     assert_failure
