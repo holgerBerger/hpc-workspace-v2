@@ -77,9 +77,9 @@ unsigned int thread_count = 0; // 0 = default (hardware_concurrency)
 // Mutex for synchronizing output from multiple threads
 static mutex print_entry_mtx;
 
-// Helper to get masked ID for display, respecting admin/root privileges
-static string getMaskedID(const DBEntry* entry) {
-    if (entry->getConfig()->isAdmin(user::getUsername())) {
+// Helper to get masked ID for display, respecting admin privileges
+static string getMaskedID(const DBEntry* entry, const bool is_admin) {
+    if (is_admin) {
         return entry->getId();
     } else {
         // the entry knows its owner (with heuristic fallback for legacy entries), so we can
@@ -98,11 +98,11 @@ static string getMaskedID(const DBEntry* entry) {
 template <> struct fmt::formatter<po::options_description> : ostream_formatter {};
 
 // print entry in traditional format, one below each other, multiline
-void print_entry(const DBEntry* entry, const Config config, const bool verbose, const bool terse,
+void print_entry(const DBEntry* entry, const Config& config, const bool is_admin, const bool verbose, const bool terse,
                  const bool permissions, const bool listexpired) {
     lock_guard<mutex> lock(print_entry_mtx);
 
-    fmt::println("Id: {}", getMaskedID(entry));
+    fmt::println("Id: {}", getMaskedID(entry, is_admin));
 
     fmt::println("    workspace directory  : {}", entry->getWSPath());
     long remaining;
@@ -163,12 +163,12 @@ void print_entry(const DBEntry* entry, const Config config, const bool verbose, 
     }
 }
 
-void print_entry_tableformat(const DBEntry* entry, const Config config, [[maybe_unused]] const bool verbose,
-                             const bool terse, [[maybe_unused]] const bool permissions, const bool listexpired) {
+void print_entry_tableformat(const DBEntry* entry, const Config& config, const bool is_admin,
+                             [[maybe_unused]] const bool verbose, const bool terse,
+                             [[maybe_unused]] const bool permissions, const bool listexpired) {
     static bool headerprinted = false;
     static bool color_checked = false;
     static bool color_output = true;
-    static mutex mtx; // protect static variables
 
     long remaining;
     auto fs = entry->getFilesystem();
@@ -189,19 +189,20 @@ void print_entry_tableformat(const DBEntry* entry, const Config config, [[maybe_
         }
     }
 
-    const string ID = getMaskedID(entry);
+    const string ID = getMaskedID(entry, is_admin);
+    const string expiration_str = terse ? string() : utils::ctime(entry->getExpiration());
 
-    // Check color support (thread-safe with mutex)
-    {
-        lock_guard<mutex> lock(mtx);
-        if (!color_checked) {
-            color_checked = true;
-            const char* no_color = std::getenv("NO_COLOR");
-            if (no_color != nullptr && no_color[0] != '\0')
-                color_output = false;
-            if (!isatty(STDOUT_FILENO))
-                color_output = false;
-        }
+    // Serialize color_checked/color_output, headerprinted, and stdout emission together so
+    // color_output is never read unlocked, the header always precedes rows, and rows cannot interleave.
+    lock_guard<mutex> lock(print_entry_mtx);
+
+    if (!color_checked) {
+        color_checked = true;
+        const char* no_color = std::getenv("NO_COLOR");
+        if (no_color != nullptr && no_color[0] != '\0')
+            color_output = false;
+        if (!isatty(STDOUT_FILENO))
+            color_output = false;
     }
 
 #pragma GCC diagnostic push // save the actual diag context
@@ -219,15 +220,8 @@ void print_entry_tableformat(const DBEntry* entry, const Config config, [[maybe_
             remaincolor = fmt::color::green;
     }
 
-    bool must_print_header = false;
-    {
-        lock_guard<mutex> lock(mtx);
-        if (!headerprinted) {
-            headerprinted = true;
-            must_print_header = true;
-        }
-    }
-    if (must_print_header) {
+    if (!headerprinted) {
+        headerprinted = true;
         if (terse) {
             fmt::println("{:<30} {:<50} {:<9}", "ID", "PATH", "REMAINING");
             fmt::println("{:=<30} {:=<50} {:=<9}", "", "", "");
@@ -250,14 +244,13 @@ void print_entry_tableformat(const DBEntry* entry, const Config config, [[maybe_
         if (color_output)
             fmt::println("{:<30}{} {:<50}{} {:<25} {:<10} {:<9}", ID,
                          ID.length() > 30 ? fmt::format("{:31}", "\n") : "", entry->getWSPath(),
-                         entry->getWSPath().length() > 50 ? fmt::format("{:82}", "\n") : "",
-                         utils::ctime(entry->getExpiration()), entry->getExtension(),
-                         fmt::styled(remaining / (24 * 3600), fg(remaincolor)));
+                         entry->getWSPath().length() > 50 ? fmt::format("{:82}", "\n") : "", expiration_str,
+                         entry->getExtension(), fmt::styled(remaining / (24 * 3600), fg(remaincolor)));
         else
             fmt::println("{:<30}{} {:<50}{} {:<25} {:<10} {:<9}", ID,
                          ID.length() > 30 ? fmt::format("{:31}", "\n") : "", entry->getWSPath(),
-                         entry->getWSPath().length() > 50 ? fmt::format("{:82}", "\n") : "",
-                         utils::ctime(entry->getExpiration()), entry->getExtension(), remaining / (24 * 3600));
+                         entry->getWSPath().length() > 50 ? fmt::format("{:82}", "\n") : "", expiration_str,
+                         entry->getExtension(), remaining / (24 * 3600));
     }
 #pragma GCC diagnostic pop
 }
@@ -419,7 +412,8 @@ int main(int argc, char** argv) {
     }
 
     // check if user is in debugusers list
-    if (!config.isDebugUser(user::getUsername())) {
+    const string username = user::getUsername(); // used for rights checks
+    if (!config.isDebugUser(username)) {
         if (debugflag || traceflag) {
             spdlog::warn("debug mode disabled, not in debugusers list");
             debugflag = false;
@@ -428,9 +422,9 @@ int main(int argc, char** argv) {
     }
 
     // root and admins can choose usernames
-    string username = user::getUsername(); // used for rights checks
-    string userpattern;                    // used for pattern matching in DB
-    if (user::isRoot() || config.isAdmin(user::getUsername())) {
+    const bool is_admin = config.isAdmin(username);
+    string userpattern; // used for pattern matching in DB
+    if (user::isRoot() || is_admin) {
         if (user != "") {
             userpattern = user;
         } else {
@@ -521,8 +515,8 @@ int main(int argc, char** argv) {
                 // Use bshoshany's parallel loop for database processing
                 global_pool
                     .submit_loop(0, matchlist.size(),
-                                 [db = db.get(), config, &matchlist, &entrylist, &mtx, listexpired, sort, shortlisting,
-                                  tableformat, permissions, terselisting, verbose](size_t i) {
+                                 [db = db.get(), &config, &matchlist, &entrylist, &mtx, is_admin, listexpired, sort,
+                                  shortlisting, tableformat, permissions, terselisting, verbose](size_t i) {
                                      try {
                                          auto entry = db->readEntry(matchlist[i], listexpired);
                                          // if entry is valid
@@ -535,13 +529,13 @@ int main(int argc, char** argv) {
                                                  // Don't hold mtx - let print functions manage their own locks
                                                  if (shortlisting) {
                                                      lock_guard<mutex> out_lock(print_entry_mtx);
-                                                     fmt::println("{}", getMaskedID(entry.get()));
+                                                     fmt::println("{}", getMaskedID(entry.get(), is_admin));
                                                  } else {
                                                      if (!tableformat)
-                                                         print_entry(entry.get(), config, verbose, terselisting,
-                                                                     permissions, listexpired);
+                                                         print_entry(entry.get(), config, is_admin, verbose,
+                                                                     terselisting, permissions, listexpired);
                                                      else
-                                                         print_entry_tableformat(entry.get(), config, verbose,
+                                                         print_entry_tableformat(entry.get(), config, is_admin, verbose,
                                                                                  terselisting, permissions,
                                                                                  listexpired);
                                                  }
@@ -582,12 +576,13 @@ int main(int argc, char** argv) {
 
             for (const auto& entry : entrylist) {
                 if (shortlisting) {
-                    fmt::println("{}", getMaskedID(entry.get()));
+                    fmt::println("{}", getMaskedID(entry.get(), is_admin));
                 } else {
                     if (!tableformat)
-                        print_entry(entry.get(), config, verbose, terselisting, permissions, listexpired);
+                        print_entry(entry.get(), config, is_admin, verbose, terselisting, permissions, listexpired);
                     else
-                        print_entry_tableformat(entry.get(), config, verbose, terselisting, permissions, listexpired);
+                        print_entry_tableformat(entry.get(), config, is_admin, verbose, terselisting, permissions,
+                                                listexpired);
                 }
             }
         }

@@ -1,6 +1,8 @@
 #include <algorithm>
+#include <atomic>
 #include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <grp.h>
@@ -152,4 +154,63 @@ TEST_CASE("user::getUserGroupList", "[user]") {
     }
 
     SECTION("unknown user returns empty") { REQUIRE(user::getUserGroupList("this_user_does_not_exist_9f3a").empty()); }
+}
+
+TEST_CASE("user::getUidGid and user::getGid", "[user]") {
+    uid_t uid = 0;
+    gid_t gid = 0;
+    REQUIRE(user::getUidGid("root", uid, gid));
+    REQUIRE(uid == 0);
+    REQUIRE(gid == 0);
+    REQUIRE_FALSE(user::getUidGid("this_user_does_not_exist_9f3a", uid, gid));
+
+    gid_t rgid = 99999;
+    REQUIRE(user::getGid("root", rgid));
+    REQUIRE(rgid == 0);
+    REQUIRE_FALSE(user::getGid("this_group_does_not_exist_9f3a", rgid));
+}
+
+TEST_CASE("user NSS helpers are thread-safe under concurrent calls", "[user]") {
+    const std::string me = user::getUsername();
+    const std::string my_home = user::getUserhome();
+    const std::string my_group = user::getGroupname();
+    const std::string my_primary = user::getGroupname(me);
+    const std::vector<std::string> my_groups = user::getUserGroupList(me);
+
+    std::atomic<int> failures{0};
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 8; ++t) {
+        threads.emplace_back([&]() {
+            for (int i = 0; i < 20; ++i) {
+                if (user::getUsername() != me)
+                    failures.fetch_add(1);
+                if (user::getUserhome() != my_home)
+                    failures.fetch_add(1);
+                if (user::getUserhome("root").empty())
+                    failures.fetch_add(1);
+                if (user::getUserhome("this_user_does_not_exist_9f3a") != "")
+                    failures.fetch_add(1);
+                if (user::getGroupname() != my_group)
+                    failures.fetch_add(1);
+                if (user::getGroupname(me) != my_primary)
+                    failures.fetch_add(1);
+                if (!user::exists("root") || user::exists("this_user_does_not_exist_9f3a"))
+                    failures.fetch_add(1);
+                if (user::getUserGroupList(me) != my_groups)
+                    failures.fetch_add(1);
+                if (user::getGrouplist().empty())
+                    failures.fetch_add(1);
+                uid_t u = 0;
+                gid_t g = 0;
+                if (!user::getUidGid("root", u, g) || u != 0 || g != 0)
+                    failures.fetch_add(1);
+                if (!user::getGid("root", g) || g != 0)
+                    failures.fetch_add(1);
+            }
+        });
+    }
+    for (auto& th : threads) {
+        th.join();
+    }
+    REQUIRE(failures.load() == 0);
 }

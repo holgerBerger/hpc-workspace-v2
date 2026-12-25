@@ -67,8 +67,6 @@
     #include <sys/mount.h>
     #include <sys/param.h>
 #endif
-// for getgrpnam
-#include <grp.h>
 #include <sys/types.h>
 
 #include <syslog.h>
@@ -78,8 +76,6 @@
 #endif
 
 #include "caps.h"
-
-#include <gsl/pointers>
 
 #include "spdlog/spdlog.h"
 
@@ -206,16 +202,16 @@ string FilesystemDBV1::createWorkspace(const string name, const string user_opti
     gid_t tgid = getgid();
 
     if (user_option.length() > 0) {
-        gsl::not_null<struct passwd*> pws = getpwnam(user_option.c_str());
-        tuid = pws->pw_uid;
-        tgid = pws->pw_gid;
+        if (!user::getUidGid(user_option, tuid, tgid)) {
+            spdlog::error("user <{}> does not exist!", user_option);
+            close(wsfd);
+            unlink(wsdir.c_str());
+            exit(-1);
+        }
     }
 
     if (groupname != "") {
-        gsl::not_null<struct group*> grp = getgrnam(groupname.c_str());
-        if (grp) {
-            tgid = grp->gr_gid;
-        }
+        user::getGid(groupname, tgid);
     }
 
     caps.raise_cap({CAP_CHOWN}, utils::SrcPos(__FILE__, __LINE__, __func__));

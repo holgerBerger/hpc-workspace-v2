@@ -46,10 +46,13 @@ std::string getUserhome(const std::string& username);
 bool isRoot();
 bool isnotSetuid();
 bool isSetuid();
-// ret7urn name of current effective group
+// return name of current effective group
 std::string getGroupname();
 // return name of the primary group of a given user, empty if user or group are unknown
 std::string getGroupname(const std::string& username);
+// resolve uid/gid for username or gid for groupname via reentrant NSS lookups
+bool getUidGid(const std::string& username, uid_t& uid, gid_t& gid);
+bool getGid(const std::string& groupname, gid_t& gid);
 // return list of groups of current process
 std::vector<std::string> getGrouplist();
 // return a list of groupnames for a given user
